@@ -27,9 +27,10 @@ pub enum HelperId {
     CodeTableSlots = 14,
     X87Recenter = 15,
     LockRmw = 16,
+    CalleeSaved = 17,
 }
 
-pub const HELPER_COUNT: usize = 17;
+pub const HELPER_COUNT: usize = 18;
 
 pub fn helper_address(id: u16) -> Option<u64> {
     let ptr: usize = match id {
@@ -50,6 +51,7 @@ pub fn helper_address(id: u16) -> Option<u64> {
         14 => crate::ac_jit_code_table_slots() as usize,
         15 => ac_jit_x87_recenter as *const () as usize,
         16 => ac_jit_lock_rmw as *const () as usize,
+        17 => ac_jit_callee_saved_violation as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -685,6 +687,24 @@ pub unsafe extern "C" fn ac_jit_yield_check(_c: *mut RecompCpu) {
 }
 
 #[no_mangle]
+/// Diagnostics (`AC_JIT_CHECK_CALLEE_SAVED=1`): a guest call returned with EBX/ESI/EDI/EBP
+/// changed (mask bits 0..3). The x86 conventions (cdecl, stdcall, thiscall, fastcall) all keep
+/// them, so outside of compiler helpers such as `__SEH_prolog4` this is a translation fault.
+/// The first 200 distinct call sites are reported.
+pub unsafe extern "C" fn ac_jit_callee_saved_violation(c: *mut RecompCpu, target: u32, ret: u32, mask: u32) {
+    static SEEN: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut seen) = SEEN.lock() else { return };
+    if seen.len() >= 200 || seen.contains(&(target, ret)) {
+        return;
+    }
+    seen.push((target, ret));
+    let cpu = &*c;
+    eprintln!(
+        "ac_jit callee-saved changed: call {target:08x} returning to {ret:08x} mask {mask:x} (1 ebx 2 esi 4 edi 8 ebp) now ebx={:08x} esi={:08x} edi={:08x} ebp={:08x} esp={:08x}",
+        cpu.c_ebx, cpu.c_esi, cpu.c_edi, cpu.c_ebp, cpu.c_esp
+    );
+}
+
 pub unsafe extern "C" fn ac_jit_unimpl(c: *mut RecompCpu, pc: u32, mnemonic_id: u32) -> ! {
     let _ = c;
     let msg = format!("unimplemented x86 instruction mnemonic_id={mnemonic_id} at 0x{pc:08X}\0");

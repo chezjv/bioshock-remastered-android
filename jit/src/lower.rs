@@ -50,6 +50,13 @@ pub fn set_strongmem_level(level: u32) {
     STRONGMEM_LEVEL.store(level.min(2), std::sync::atomic::Ordering::Relaxed);
 }
 
+static CHECK_CALLEE_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Diagnostics: after every guest call, compare EBX/ESI/EDI/EBP with their values before it.
+pub fn set_check_callee_saved(on: bool) {
+    CHECK_CALLEE_SAVED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn strongmem_level() -> u32 {
     STRONGMEM_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -556,6 +563,7 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) sig_lock_rmw: cranelift_codegen::ir::SigRef,
     pub(crate) sig_u32_u32: cranelift_codegen::ir::SigRef,
     pub(crate) sig_unimpl: cranelift_codegen::ir::SigRef,
+    pub(crate) sig_callee_saved: cranelift_codegen::ir::SigRef,
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
@@ -2327,6 +2335,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.push32(ret_v);
                 let need_arith = (self.cur_live_flags & ALL_ARITH_FLAGS) != 0;
                 self.flush_before_call(need_arith || self.usage.writes_df);
+                // ModRM order: 3 ebx, 5 ebp, 6 esi, 7 edi
+                let saved_before = if CHECK_CALLEE_SAVED.load(std::sync::atomic::Ordering::Relaxed) {
+                    Some([3usize, 6, 7, 5].map(|r| self.b.ins().load(types::I32, mf_trusted(), self.cpu, GPR_OFFSETS[r])))
+                } else {
+                    None
+                };
 
                 // Inline probe-0 CodeTable fast-path: skips ac_jit_call C FFI, OnceLock, and ldar barrier.
                 let slots_gv = self.helper_gv(HelperId::CodeTableSlots);
@@ -2379,6 +2393,29 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
                 self.b.switch_to_block(cont_blk);
                 self.b.seal_block(cont_blk);
+
+                if let Some(before) = saved_before {
+                    let mut mask = self.b.ins().iconst(types::I32, 0);
+                    for (bit, (r, old)) in [3usize, 6, 7, 5].iter().zip(before.iter()).enumerate() {
+                        let now = self.b.ins().load(types::I32, mf_trusted(), self.cpu, GPR_OFFSETS[*r]);
+                        let ne = self.b.ins().icmp(IntCC::NotEqual, now, *old);
+                        let ne32 = self.b.ins().uextend(types::I32, ne);
+                        let sh = self.b.ins().ishl_imm(ne32, bit as i64);
+                        mask = self.b.ins().bor(mask, sh);
+                    }
+                    let bad_blk = self.b.create_block();
+                    let ok_blk = self.b.create_block();
+                    self.b.set_cold_block(bad_blk);
+                    self.b.ins().brif(mask, bad_blk, &[], ok_blk, &[]);
+                    self.b.switch_to_block(bad_blk);
+                    self.b.seal_block(bad_blk);
+                    let gv_cs = self.helper_gv(HelperId::CalleeSaved);
+                    let fptr_cs = self.b.ins().symbol_value(types::I64, gv_cs);
+                    self.b.ins().call_indirect(self.sig_callee_saved, fptr_cs, &[self.cpu, target_v, ret_v, mask]);
+                    self.b.ins().jump(ok_blk, &[]);
+                    self.b.switch_to_block(ok_blk);
+                    self.b.seal_block(ok_blk);
+                }
 
                 self.reload_after_call(need_arith || self.usage.uses_df);
                 Ok(false)
@@ -2893,6 +2930,7 @@ pub fn compile_function_for_isa(
         let sig_lock_rmw = mk_sig(&mut b, &[types::I64, types::I32, types::I32, types::I32, types::I32], Some(types::I32));
         let sig_u32_u32 = mk_sig(&mut b, &[types::I64, types::I64, types::I32, types::I32], None);
         let sig_unimpl = mk_sig(&mut b, &[types::I64, types::I32, types::I32], None);
+        let sig_callee_saved = mk_sig(&mut b, &[types::I64, types::I32, types::I32, types::I32], None);
 
         let mut blocks = HashMap::with_capacity(decoded.block_starts.len());
         for &start in &decoded.block_starts {
@@ -2956,6 +2994,7 @@ pub fn compile_function_for_isa(
             sig_lock_rmw,
             sig_u32_u32,
             sig_unimpl,
+            sig_callee_saved,
         };
 
         lower.load_state_from_cpu(entry_live_flags);

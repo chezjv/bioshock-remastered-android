@@ -295,6 +295,13 @@ pub unsafe extern "C" fn ac_jit_init(
     lower::set_strongmem_level(strongmem);
     eprintln!("ac_jit strong memory ordering level {strongmem} (parallel guest threads: {parallel})");
     let sha16 = if strongmem == 0 { sha16 } else { format!("{sha16}-sm{strongmem}") };
+    let check_cs = std::env::var("AC_JIT_CHECK_CALLEE_SAVED").map(|v| v.trim() == "1").unwrap_or(false);
+    lower::set_check_callee_saved(check_cs);
+    if check_cs {
+        eprintln!("ac_jit diagnostics: callee-saved registers checked after every guest call");
+    }
+    // the checks are compiled in: such code must not share the cache of the normal one
+    let sha16 = if check_cs { format!("{sha16}-cs") } else { sha16 };
 
     let aot_ptr = AOT_BUNDLE_PTR.load(Ordering::Acquire);
     let aot_len = AOT_BUNDLE_LEN.load(Ordering::Acquire);
