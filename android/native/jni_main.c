@@ -59,7 +59,23 @@ static void log_host_addr(const char *what, uintptr_t a) {
                (unsigned long)(a - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?",
                di.dli_saddr ? (unsigned long)(a - (uintptr_t)di.dli_saddr) : 0ul);
     } else {
-        TM_ERR("host %s %p (JIT code or anonymous memory)", what, (void *)a);
+        uintptr_t start = 0;
+        uint32_t gva = a ? ac_jit_guest_for_host(a, &start) : 0;
+        if (gva) {
+            TM_ERR("host %s %p in JIT code: compiled guest function %08X + host offset %#lx", what, (void *)a, gva,
+                   (unsigned long)(a - start));
+            /* the arm64 words around it (24 before, 4 after), to read the faulting access */
+            char words[24 * 9 + 8 * 9 + 8]; int n = 0;
+            const uint32_t *w = (const uint32_t *)(a & ~(uintptr_t)3);
+            for (int i = -24; i <= 4; i++) {
+                if ((uintptr_t)(w + i) < start) continue;
+                n += snprintf(words + n, sizeof words - n, i == 0 ? " [%08x]" : " %08x", w[i]);
+                if (n > (int)sizeof words - 12) break;
+            }
+            TM_ERR("host %s code:%s", what, words);
+        }
+        else
+            TM_ERR("host %s %p (JIT code or anonymous memory)", what, (void *)a);
     }
 }
 

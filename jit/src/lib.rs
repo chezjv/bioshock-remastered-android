@@ -372,6 +372,29 @@ pub unsafe extern "C" fn ac_jit_run_unwrapped(
     engine().run_loop(cpu, mem_base, target_va, expected_ret, true);
 }
 
+/// Diagnostics (crash handler): the guest VA of the compiled function whose host code starts
+/// closest below `host_pc`, and that start in `*start_out`; 0 when none.
+#[no_mangle]
+pub unsafe extern "C" fn ac_jit_guest_for_host(host_pc: usize, start_out: *mut usize) -> u32 {
+    let Some(eng) = ENGINE.get() else { return 0 };
+    let a = eng.main_table.nearest_below(host_pc);
+    let b = eng.eh_body_table.nearest_below(host_pc);
+    let best = match (a, b) {
+        (Some(x), Some(y)) => Some(if x.1 >= y.1 { x } else { y }),
+        (x, None) => x,
+        (None, y) => y,
+    };
+    match best {
+        Some((va, p)) => {
+            if !start_out.is_null() {
+                *start_out = p;
+            }
+            va
+        }
+        None => 0,
+    }
+}
+
 /// Query JIT statistics for live UI progress display.
 #[no_mangle]
 pub unsafe extern "C" fn ac_jit_stats(compiled_out: *mut u64, cached_out: *mut u64) {
