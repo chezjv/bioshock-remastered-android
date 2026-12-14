@@ -132,6 +132,25 @@ void tm_dump_state(const char *why) {
     {
         extern const char *tm_shim_key_for_fn(uintptr_t fn);
         unsigned top = g_shim_ring_i, me = tm_thread_id(), shown = 0;
+        /* BSR_DIAG_RET=<lo>-<hi> (hex): every recorded shim call returning into that guest range */
+        const char *rr = getenv("BSR_DIAG_RET");
+        if (rr) {
+            uint32_t lo = (uint32_t)strtoul(rr, NULL, 16), hi = lo;
+            const char *dash = strchr(rr, '-');
+            if (dash) hi = (uint32_t)strtoul(dash + 1, NULL, 16);
+            unsigned n_in = 0;
+            for (unsigned i = 1; i <= TM_SHIM_RING && i <= top && n_in < 200; i++) {
+                unsigned k = (top - i) % TM_SHIM_RING;
+                if (g_shim_ring[k].tid != me || g_shim_ring[k].ret < lo || g_shim_ring[k].ret >= hi) continue;
+                n_in++;
+                const char *key = tm_shim_key_for_fn(g_shim_ring[k].fn);
+                TM_ERR("shim into range -%u: %s ret %08X args %08X %08X %08X esp %08X->%08X (popped %d)", i, key ? key : "?",
+                       g_shim_ring[k].ret, g_shim_ring[k].a0, g_shim_ring[k].a1, g_shim_ring[k].a2,
+                       g_shim_ring[k].esp0, g_shim_ring[k].esp1,
+                       g_shim_ring[k].esp1 ? (int)(g_shim_ring[k].esp1 - g_shim_ring[k].esp0) : -1);
+            }
+            TM_ERR("shims into range %08X-%08X: %u", lo, hi, n_in);
+        }
         unsigned skipped = 0;
         for (unsigned i = 1; i <= TM_SHIM_RING && i <= top && shown < 160; i++) {
             unsigned k = (top - i) % TM_SHIM_RING;
