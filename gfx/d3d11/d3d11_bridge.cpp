@@ -1614,6 +1614,9 @@ static void out_GetDisplayModeList(void) { auto* o = N<IDXGIOutput>(ARG(0)); UIN
 static void out_FindClosestMatchingMode(void) { auto* o = N<IDXGIOutput>(ARG(0)); HRESULT hr = o->FindClosestMatchingMode((DXGI_MODE_DESC*)G2H(ARG(1)), (DXGI_MODE_DESC*)G2H(ARG(2)), as_unknown(ARG(3))); RET((uint32_t)hr, 4); }
 static void out_ok1(void) { RET(HR_OK, 1); }
 static void out_ok2(void) { RET(HR_OK, 2); }
+/* IDXGIOutput::TakeOwnership(this, IUnknown *pDevice, BOOL Exclusive): three arguments. With two,
+   the fullscreen path of the GOG BioshockHD.exe returned with ESP 4 bytes short and lost EBX/ESI/EDI. */
+static void out_ok3(void) { RET(HR_OK, 3); }
 static void out_fail2(void) { RET(HR_FAIL, 2); }
 static void dxgidev_GetParent(void) {
     auto* d = N<IDXGIObject>(ARG(0));
