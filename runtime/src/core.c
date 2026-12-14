@@ -95,7 +95,7 @@ void tm_status(const char *fmt, ...) {
 
 /* Diagnostics: the last host shims called, dumped at a crash with the guest esp before and after
  * each call (the lock-free fast ones are only seen with BSR_DIAG_SHIMS=1, see ac_jit_resolve_host_shim). */
-#define TM_SHIM_RING 2048
+#define TM_SHIM_RING 16384
 static struct { uintptr_t fn; uint32_t ret, a0, a1, a2, tid, esp0, esp1; } g_shim_ring[TM_SHIM_RING];
 static unsigned g_shim_ring_i;
 static unsigned shim_ring_note(uintptr_t fn) {
@@ -132,16 +132,23 @@ void tm_dump_state(const char *why) {
     {
         extern const char *tm_shim_key_for_fn(uintptr_t fn);
         unsigned top = g_shim_ring_i, me = tm_thread_id(), shown = 0;
-        for (unsigned i = 1; i <= TM_SHIM_RING && i <= top && shown < 80; i++) {
+        unsigned skipped = 0;
+        for (unsigned i = 1; i <= TM_SHIM_RING && i <= top && shown < 160; i++) {
             unsigned k = (top - i) % TM_SHIM_RING;
             if (g_shim_ring[k].tid != me) continue;
-            shown++;
             const char *key = tm_shim_key_for_fn(g_shim_ring[k].fn);
+            /* the heap and lock calls that flood the ring, when they popped what they should */
+            int d = g_shim_ring[k].esp1 ? (int)(g_shim_ring[k].esp1 - g_shim_ring[k].esp0) : -1;
+            if (key && i > 8 && ((strstr(key, "_aligned_") && d == 4) || (strstr(key, "CriticalSection") && d == 8)
+                                 || ((strstr(key, "!malloc") || strstr(key, "!free") || strstr(key, "!realloc")) && d == 4)
+                                 || ((strstr(key, "!Heap") || strstr(key, "!Tls") || strstr(key, "!Fls")) && d >= 8))) { skipped++; continue; }
+            shown++;
             TM_ERR("last shim -%u: %s ret %08X args %08X %08X %08X esp %08X->%08X (popped %d)", i, key ? key : "?",
                    g_shim_ring[k].ret, g_shim_ring[k].a0, g_shim_ring[k].a1, g_shim_ring[k].a2,
                    g_shim_ring[k].esp0, g_shim_ring[k].esp1,
-                   g_shim_ring[k].esp1 ? (int)(g_shim_ring[k].esp1 - g_shim_ring[k].esp0) : -1);
+                   d);
         }
+        TM_ERR("last shims: %u heap/lock calls with the expected pop not shown", skipped);
     }
     if (g_esp) {
         /* Return addresses into the image or a lifted module among the next 1024 stack dwords
