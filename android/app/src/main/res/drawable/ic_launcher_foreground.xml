@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Original Rapture Art Deco Lighthouse & Ocean Beacon emblem -->
+    <!-- Outer brass Art Deco ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#DAAE58"
+        android:strokeWidth="2.4"
+        android:pathData="M54,18 A36,36 0 1,0 54,90 A36,36 0 1,0 54,18 Z" />
+    <!-- Art Deco beacon rays -->
+    <path
+        android:fillColor="#332AA8B0"
+        android:pathData="M54,36 L22,26 L22,42 Z" />
+    <path
+        android:fillColor="#332AA8B0"
+        android:pathData="M54,36 L86,26 L86,42 Z" />
+    <path
+        android:fillColor="#44DAAE58"
+        android:pathData="M54,35 L30,22 L36,36 Z" />
+    <path
+        android:fillColor="#44DAAE58"
+        android:pathData="M54,35 L78,22 L72,36 Z" />
+    <!-- Lighthouse tower -->
+    <path
+        android:fillColor="#C9A04C"
+        android:pathData="M48,40 L60,40 L64,76 L44,76 Z" />
+    <!-- Lantern glass -->
+    <path
+        android:fillColor="#66E0E8"
+        android:pathData="M49,31 L59,31 L59,40 L49,40 Z" />
+    <!-- Art Deco dome cap -->
+    <path
+        android:fillColor="#E8C472"
+        android:pathData="M47,31 L54,23 L61,31 Z" />
+    <!-- Deep sea waves -->
+    <path
+        android:fillColor="#165C6E"
+        android:pathData="M24,74 Q39,69 54,74 T84,74 L84,84 Q54,92 24,84 Z" />
+    <path
+        android:fillColor="#2AA8B0"
+        android:pathData="M28,78 Q41,74 54,78 T80,78 L80,82 Q54,88 28,82 Z" />
+</vector>
