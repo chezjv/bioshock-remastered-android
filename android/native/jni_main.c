@@ -51,8 +51,19 @@ void tm_dxvk_log(int level, const char *line) {
     }
 }
 
+static void log_host_addr(const char *what, uintptr_t a) {
+    Dl_info di; memset(&di, 0, sizeof di);
+    if (a && dladdr((void *)a, &di) && di.dli_fname) {
+        const char *base = strrchr(di.dli_fname, '/');
+        TM_ERR("host %s %p = %s+%#lx (nearest exported symbol %s+%#lx)", what, (void *)a, base ? base + 1 : di.dli_fname,
+               (unsigned long)(a - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?",
+               di.dli_saddr ? (unsigned long)(a - (uintptr_t)di.dli_saddr) : 0ul);
+    } else {
+        TM_ERR("host %s %p (JIT code or anonymous memory)", what, (void *)a);
+    }
+}
+
 static void on_signal(int sig, siginfo_t *si, void *uc) {
-    (void)uc;
     uintptr_t a = (uintptr_t)si->si_addr, b = (uintptr_t)g_mem_base;
     char msg[256];
     uint32_t fn = tm_cpu_bound() ? g_cur_func : 0;
@@ -62,6 +73,18 @@ static void on_signal(int sig, siginfo_t *si, void *uc) {
         snprintf(msg, sizeof msg, "signal %d at host address %p in guest function %08X", sig, si->si_addr, fn);
     status_sink(msg);
     TM_ERR("CRASH: %s", msg);
+#if defined(__aarch64__)
+    if (uc) {
+        ucontext_t *u = (ucontext_t *)uc;
+        log_host_addr("pc", (uintptr_t)u->uc_mcontext.pc);
+        log_host_addr("lr", (uintptr_t)u->uc_mcontext.regs[30]);
+        TM_ERR("host x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx sp=%llx",
+               (unsigned long long)u->uc_mcontext.regs[0], (unsigned long long)u->uc_mcontext.regs[1],
+               (unsigned long long)u->uc_mcontext.regs[2], (unsigned long long)u->uc_mcontext.regs[3],
+               (unsigned long long)u->uc_mcontext.regs[4], (unsigned long long)u->uc_mcontext.regs[5],
+               (unsigned long long)u->uc_mcontext.sp);
+    }
+#endif
     tm_dump_state(msg);
     sleep(30);
     _exit(128 + sig);
