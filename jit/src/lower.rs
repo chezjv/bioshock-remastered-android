@@ -28,6 +28,32 @@ use std::sync::OnceLock;
 const ALL_ARITH_FLAGS: u32 =
     RflagsBits::CF | RflagsBits::PF | RflagsBits::AF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
 
+/// Strong memory ordering for guest threads that run in parallel (`AC_JIT_STRONGMEM`).
+///
+/// x86 is TSO: the stores of one thread become visible to the others in program order, and its
+/// loads are never seen out of order. ARM64 promises neither. Lock-free x86 code relies on it,
+/// e.g. the Unreal Engine 3 render command ring buffer: the game thread writes a command, then
+/// publishes it by advancing the write pointer; the rendering thread reads the pointer, then the
+/// command. Without ordering the rendering thread can see the new pointer and a command whose
+/// vtable is still zero (crash at guest address 4 during start-up on a Snapdragon 8 Gen 2).
+///
+/// * 0: no barrier (the generated code of the original port).
+/// * 1: a full barrier (`dmb ish`) at the end of every guest basic block that stored an integer
+///      outside the stack, and before such a store when the previous one of the block went
+///      through another base register (another object).
+/// * 2: level 1, blocks that may have stored a float or a vector count too, and a barrier at
+///      every guest call and return, which also orders the loads of a callee after those of
+///      its caller (and the reverse).
+static STRONGMEM_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_strongmem_level(level: u32) {
+    STRONGMEM_LEVEL.store(level.min(2), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn strongmem_level() -> u32 {
+    STRONGMEM_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 pub struct CompiledCode {
     pub bytes: Vec<u8>,
@@ -509,6 +535,14 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) usage: FunctionUsage,
     pub(crate) entry_va: u32,
     pub(crate) is_thunk: bool,
+    /// Strong memory ordering (see `set_strongmem_level`): level, "this block stored to guest
+    /// memory outside the stack", base register of that last store and whether it still holds
+    /// the same value, "EBP is the frame pointer of this function".
+    pub(crate) sm_level: u32,
+    pub(crate) sm_pending: bool,
+    pub(crate) sm_last_base: Register,
+    pub(crate) sm_last_valid: bool,
+    pub(crate) sm_frame_ebp: bool,
     helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
     pub(crate) sig_call_guest: cranelift_codegen::ir::SigRef,
     pub(crate) sig_jit_fn: cranelift_codegen::ir::SigRef,
@@ -726,7 +760,45 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     #[inline]
     pub(crate) fn write_gpr32(&mut self, idx: usize, v: Value) {
+        if self.sm_last_valid {
+            if let Some((bi, _, _)) = gpr_info(self.sm_last_base) {
+                if bi == idx {
+                    self.sm_last_valid = false;
+                }
+            }
+        }
         self.b.def_var(self.regs[idx], v);
+    }
+
+    /// Strong memory ordering: called before an integer store to guest memory.
+    fn sm_before_store(&mut self, ins: &Instruction) {
+        if self.sm_level == 0 {
+            return;
+        }
+        let base = ins.memory_base();
+        if base == Register::ESP || (base == Register::EBP && self.sm_frame_ebp) {
+            return;
+        }
+        let same_object = self.sm_last_valid && base != Register::None && base == self.sm_last_base;
+        if self.sm_pending && !same_object {
+            self.b.ins().fence();
+        }
+        self.sm_pending = true;
+        self.sm_last_base = base;
+        self.sm_last_valid = true;
+    }
+
+    /// Strong memory ordering: called before a guest instruction that leaves the straight line
+    /// (branch, call, return) and at the end of a guest basic block.
+    fn sm_block_end(&mut self, always: bool) {
+        if self.sm_level == 0 {
+            return;
+        }
+        if self.sm_pending || always {
+            self.b.ins().fence();
+        }
+        self.sm_pending = false;
+        self.sm_last_valid = false;
     }
 
     fn read_reg(&mut self, reg: Register) -> Value {
@@ -916,6 +988,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         match ins.op_kind(op) {
             OpKind::Register => self.write_reg(ins.op_register(op), val),
             OpKind::Memory => {
+                self.sm_before_store(ins);
                 let ptr = self.mem_host_ptr(ins);
                 self.store_mem_sized(ptr, val, size);
             }
@@ -1984,6 +2057,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 } else {
                     0u32
                 };
+                if self.sm_level != 0 {
+                    // movs / stos store through EDI in the helper
+                    self.sm_pending = true;
+                    self.sm_last_valid = false;
+                }
                 self.flush_all_touched_to_cpu();
                 let opv = self.b.ins().iconst(types::I32, op as i64);
                 let szv = self.b.ins().iconst(types::I32, esz as i64);
@@ -2703,6 +2781,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         }
                         _ => self.b.ins().bxor(val, mask),
                     };
+                    self.sm_before_store(ins);
                     self.store_mem_sized(ptr, nv, sz);
                 }
             }
@@ -2823,6 +2902,23 @@ pub fn compile_function_for_isa(
         }
 
         let is_thunk = decoded.instructions.len() <= 6 && decoded.block_starts.len() == 1;
+        // `push ebp; mov ebp, esp`: EBP addresses the stack frame for the whole function.
+        let sm_frame_ebp = {
+            let mut it = decoded.instructions.range(decoded.entry..);
+            match (it.next(), it.next()) {
+                (Some((_, i0)), Some((_, i1))) => {
+                    i0.mnemonic() == Mnemonic::Push
+                        && i0.op0_kind() == OpKind::Register
+                        && i0.op0_register() == Register::EBP
+                        && i1.mnemonic() == Mnemonic::Mov
+                        && i1.op0_kind() == OpKind::Register
+                        && i1.op0_register() == Register::EBP
+                        && i1.op1_kind() == OpKind::Register
+                        && i1.op1_register() == Register::ESP
+                }
+                _ => false,
+            }
+        };
         let mut lower = Lowerer {
             b: &mut b,
             cpu,
@@ -2842,6 +2938,11 @@ pub fn compile_function_for_isa(
             usage,
             entry_va: decoded.entry,
             is_thunk,
+            sm_level: strongmem_level(),
+            sm_pending: false,
+            sm_last_base: Register::None,
+            sm_last_valid: false,
+            sm_frame_ebp,
             helper_gvs: [None; HELPER_COUNT],
             sig_call_guest,
             sig_jit_fn,
@@ -2871,15 +2972,38 @@ pub fn compile_function_for_isa(
 
             let mut pc = start_pc;
             let mut terminated = false;
+            lower.sm_pending = false;
+            lower.sm_last_valid = false;
 
             while let Some(ins) = decoded.instructions.get(&pc) {
                 if pc != start_pc && lower.blocks.contains_key(&pc) {
                     let next_blk = lower.blocks[&pc];
+                    lower.sm_block_end(false);
                     lower.b.ins().jump(next_blk, &[]);
                     terminated = true;
                     break;
                 }
                 lower.cur_live_flags = live_flags.get(&pc).copied().unwrap_or(ALL_ARITH_FLAGS);
+                if lower.sm_level != 0 {
+                    let fc = ins.flow_control();
+                    if fc != FlowControl::Next {
+                        let always = lower.sm_level >= 2
+                            && matches!(fc, FlowControl::Call | FlowControl::IndirectCall | FlowControl::Return);
+                        lower.sm_block_end(always);
+                    } else if lower.sm_level >= 2
+                        && !lower.sm_pending
+                        && ins.op0_kind() == OpKind::Memory
+                        && !matches!(ins.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
+                    {
+                        // A float or vector store does not go through write_op_sized: any
+                        // instruction with a memory destination outside the stack counts.
+                        let base = ins.memory_base();
+                        if !(base == Register::ESP || (base == Register::EBP && lower.sm_frame_ebp)) {
+                            lower.sm_pending = true;
+                            lower.sm_last_valid = false;
+                        }
+                    }
+                }
                 let ended = lower.lower_insn(ins)?;
                 if ended {
                     terminated = true;
@@ -2889,6 +3013,7 @@ pub fn compile_function_for_isa(
             }
 
             if !terminated {
+                lower.sm_block_end(false);
                 let tv = lower.b.ins().iconst(types::I32, pc as i64);
                 lower.emit_tail(tv);
             }

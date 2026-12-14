@@ -278,6 +278,24 @@ pub unsafe extern "C" fn ac_jit_init(
     let fp_slice = core::slice::from_raw_parts(exe_ptr, fp_len);
     let sha16 = sha256::hex16(&sha256::sha256(fp_slice));
 
+    // Strong memory ordering (lower::set_strongmem_level). Guest threads that take turns under
+    // the machine lock (TM_PARALLEL_JIT=0) need none. In parallel the default is the safest
+    // level; AC_JIT_STRONGMEM=0|1|2 chooses. Each level has its own code cache file.
+    let parallel = std::env::var("TM_PARALLEL_JIT").map(|v| !v.starts_with('0')).unwrap_or(true);
+    let strongmem = match std::env::var("AC_JIT_STRONGMEM").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(n) => n.min(2),
+        None => {
+            if parallel {
+                2
+            } else {
+                0
+            }
+        }
+    };
+    lower::set_strongmem_level(strongmem);
+    eprintln!("ac_jit strong memory ordering level {strongmem} (parallel guest threads: {parallel})");
+    let sha16 = if strongmem == 0 { sha16 } else { format!("{sha16}-sm{strongmem}") };
+
     let aot_ptr = AOT_BUNDLE_PTR.load(Ordering::Acquire);
     let aot_len = AOT_BUNDLE_LEN.load(Ordering::Acquire);
     let aot_loaded = if !aot_ptr.is_null() && aot_len >= 24 {
