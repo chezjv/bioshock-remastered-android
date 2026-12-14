@@ -93,20 +93,25 @@ void tm_status(const char *fmt, ...) {
     if (tm_status_sink) tm_status_sink(buf);
 }
 
-/* Diagnostics: the last host shims called (the lock-free fast ones excepted), dumped at a crash. */
-#define TM_SHIM_RING 32
-static struct { uintptr_t fn; uint32_t ret, a0, a1, a2, tid; } g_shim_ring[TM_SHIM_RING];
+/* Diagnostics: the last host shims called, dumped at a crash with the guest esp before and after
+ * each call (the lock-free fast ones are only seen with BSR_DIAG_SHIMS=1, see ac_jit_resolve_host_shim). */
+#define TM_SHIM_RING 2048
+static struct { uintptr_t fn; uint32_t ret, a0, a1, a2, tid, esp0, esp1; } g_shim_ring[TM_SHIM_RING];
 static unsigned g_shim_ring_i;
-static void shim_ring_note(uintptr_t fn) {
+static unsigned shim_ring_note(uintptr_t fn) {
     unsigned k = __atomic_fetch_add(&g_shim_ring_i, 1u, __ATOMIC_RELAXED) % TM_SHIM_RING;
     uint32_t sp = g_esp;
+    g_shim_ring[k].esp0 = sp;
+    g_shim_ring[k].esp1 = 0;
     g_shim_ring[k].fn = fn;
     g_shim_ring[k].ret = sp ? rd32(sp) : 0;
     g_shim_ring[k].a0 = sp ? rd32(sp + 4) : 0;
     g_shim_ring[k].a1 = sp ? rd32(sp + 8) : 0;
     g_shim_ring[k].a2 = sp ? rd32(sp + 12) : 0;
     g_shim_ring[k].tid = tm_thread_id();
+    return k;
 }
+static inline void shim_ring_done(unsigned k) { g_shim_ring[k].esp1 = g_esp; }
 
 void tm_dump_state(const char *why) {
     if (!tm_cpu_bound()) { TM_ERR("==== %s on a host thread without guest state ====", why); return; }
@@ -126,12 +131,16 @@ void tm_dump_state(const char *why) {
     if (n) TM_ERR("icall ring:%s", line);
     {
         extern const char *tm_shim_key_for_fn(uintptr_t fn);
-        unsigned top = g_shim_ring_i;
-        for (unsigned i = 1; i <= TM_SHIM_RING && i <= top; i++) {
+        unsigned top = g_shim_ring_i, me = tm_thread_id(), shown = 0;
+        for (unsigned i = 1; i <= TM_SHIM_RING && i <= top && shown < 80; i++) {
             unsigned k = (top - i) % TM_SHIM_RING;
+            if (g_shim_ring[k].tid != me) continue;
+            shown++;
             const char *key = tm_shim_key_for_fn(g_shim_ring[k].fn);
-            TM_ERR("last shim -%u: %s ret %08X args %08X %08X %08X thread %u", i, key ? key : "?",
-                   g_shim_ring[k].ret, g_shim_ring[k].a0, g_shim_ring[k].a1, g_shim_ring[k].a2, g_shim_ring[k].tid);
+            TM_ERR("last shim -%u: %s ret %08X args %08X %08X %08X esp %08X->%08X (popped %d)", i, key ? key : "?",
+                   g_shim_ring[k].ret, g_shim_ring[k].a0, g_shim_ring[k].a1, g_shim_ring[k].a2,
+                   g_shim_ring[k].esp0, g_shim_ring[k].esp1,
+                   g_shim_ring[k].esp1 ? (int)(g_shim_ring[k].esp1 - g_shim_ring[k].esp0) : -1);
         }
     }
     if (g_esp) {
@@ -722,9 +731,10 @@ int tm_parallel_jit_enabled(void) {
 
 void ac_jit_invoke_shim(tm_shim_fn fn) {
     int held = t_holds;
-    shim_ring_note((uintptr_t)fn);
+    unsigned k = shim_ring_note((uintptr_t)fn);
     if (!held) tm_machine_lock();
     fn();
+    shim_ring_done(k);
     if (!held) tm_machine_unlock();
 }
 
@@ -746,6 +756,11 @@ __attribute__((constructor)) static void tm_core_ctor(void) { recomp_yield_hook 
 
 /* ------------------------------------------------ host -> guest calls */
 #ifdef AC_LAZY_JIT
+static int diag_all_shims(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("BSR_DIAG_SHIMS"); v = e && *e == '1'; }
+    return v;
+}
 int ac_jit_resolve_host_shim(uint32_t va, uintptr_t *out_shim, uint32_t *out_export_va) {
     if (__builtin_expect(tm_log_level >= TM_LOG_TRACE, 0)) return 0;
     if (__builtin_expect(g_override_count != 0, 0) &&
@@ -765,6 +780,15 @@ int ac_jit_resolve_host_shim(uint32_t va, uintptr_t *out_shim, uint32_t *out_exp
         if ((kind == 1 || kind == 3) && fn) {
             *out_shim = (uintptr_t)fn;
             *out_export_va = 0;
+            if (kind == 3 && diag_all_shims()) {
+                /* BSR_DIAG_SHIMS=1: the lock-free shims go through ac_jit_invoke_shim too, so that the
+                 * crash dump sees them, except those that block (they must not hold the machine lock). */
+                const char *key = tm_import_name(va), *nm = key ? strchr(key, '!') : NULL;
+                nm = nm ? nm + 1 : "";
+                int blocks = !strncmp(nm, "Wait", 4) || !strncmp(nm, "Sleep", 5) || !strncmp(nm, "EnterCriticalSection", 20)
+                    || !strcmp(nm, "SwitchToThread") || (key && (!strncmp(key, "com.", 4) || !strncmp(key, "d3d9bridge", 10)));
+                if (!blocks) return 1;
+            }
             return kind;
         } else if (kind == 2 && exp_va) {
             *out_shim = 0;
@@ -798,9 +822,10 @@ int ac_jit_try_host(uint32_t va, uint32_t expected_ret, uint32_t *next_va) {
         if (kind == 0) kind = tm_lookup_import_jit(va, &fn, &exp_va);
         if ((kind == 1 || kind == 3) && fn) {
             uint32_t ret_va = rd32(g_esp);
-            shim_ring_note((uintptr_t)fn);
+            unsigned rk = shim_ring_note((uintptr_t)fn);
             if (kind == 3 || t_holds) fn();
             else { tm_machine_lock(); fn(); tm_machine_unlock(); }
+            shim_ring_done(rk);
             *next_va = ret_va;
             return 1;
         } else if (kind == 2 && exp_va) {
