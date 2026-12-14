@@ -483,6 +483,20 @@ int tm_bind_imports(void) {
 }
 
 /* ------------------------------------------------ lifted bundled DLLs */
+/* 1 when va lies in an executable section of the PE image mapped at base. A DLL can export
+ * data (MSVCP110.dll exports the vtables of its iostream classes and the locale::id objects of
+ * its facets): such an export must be bound as an address, not called. */
+static int image_va_is_code(uint32_t base, uint32_t va) {
+    uint32_t pe = base + rd32(base + 0x3C);
+    uint16_t nsec = rd16(pe + 6), optsz = rd16(pe + 20);
+    uint32_t sh = pe + 24 + optsz;
+    for (int i = 0; i < nsec; i++, sh += 40) {
+        uint32_t vsz = rd32(sh + 8), sva = base + rd32(sh + 12), ch = rd32(sh + 36);
+        if (va >= sva && va < sva + vsz) return (ch & 0x20000000u) != 0;   /* IMAGE_SCN_MEM_EXECUTE */
+    }
+    return 1;
+}
+
 /* Map one DLL from the game directory at the base it was lifted for. Returns
  * its entry point VA (0 if none), or 0xFFFFFFFF on failure. */
 static uint32_t load_module(const tm_lifted_module *m) {
@@ -579,6 +593,7 @@ static uint32_t load_module(const tm_lifted_module *m) {
         for (uint32_t i = 0; i < nnames; i++) {
             const char *nm = (const char *)G2H(base + rd32(names + 4 * i));
             uint32_t fva = base + rd32(funcs + 4u * rd16(ords + 2 * i));
+            if (!image_va_is_code(base, fva)) { tm_register_data_import(m->dll, nm, fva); nexp++; continue; }
 #ifdef AC_LAZY_JIT
             /* Encode guest VA with bit 0 = 0 so ac_jit_try_host jumps directly into JIT code. */
             tm_register_lifted_export(m->dll, nm, (recomp_func_t)((uintptr_t)fva << 1));
@@ -597,6 +612,50 @@ static uint32_t load_module(const tm_lifted_module *m) {
     return entry ? base + entry : 0;
 }
 
+/* The main image was bound before the lifted modules existed: an import that turned out to be
+ * a data export of one of them still points at its synthetic shim address. Point it at the data. */
+static int rebind_data_imports(uint32_t base) {
+    uint32_t pe = base + rd32(base + 0x3C);
+    uint32_t imp = rd32(pe + 24 + 96 + 8);
+    int n = 0;
+    if (imp) for (uint32_t d = base + imp; rd32(d + 12); d += 20) {
+        uint32_t iat = base + rd32(d + 16);
+        for (uint32_t k = 0;; k++) {
+            uint32_t va = rd32(iat + 4 * k);
+            if (!va) break;
+            if (va < TM_SHIM_BASE || va >= TM_SHIM_BASE + g_nshims * TM_SHIM_STRIDE || (va - TM_SHIM_BASE) % TM_SHIM_STRIDE) continue;
+            uint32_t dva = g_shims[(va - TM_SHIM_BASE) / TM_SHIM_STRIDE].data_va;
+            if (dva) { wr32(iat + 4 * k, dva); n++; }
+        }
+    }
+    return n;
+}
+
+/* Imports of the main image still without an implementation once every module is in. */
+static void report_missing_imports(uint32_t base) {
+    uint32_t pe = base + rd32(base + 0x3C);
+    uint32_t imp = rd32(pe + 24 + 96 + 8);
+    int n = 0;
+    if (imp) for (uint32_t d = base + imp; rd32(d + 12); d += 20) {
+        const char *dll = (const char *)G2H(base + rd32(d + 12));
+        uint32_t ilt = rd32(d) ? base + rd32(d) : base + rd32(d + 16);
+        for (uint32_t k = 0;; k++) {
+            uint32_t ent = rd32(ilt + 4 * k);
+            if (!ent) break;
+            char name[256];
+            if (ent & 0x80000000u) snprintf(name, sizeof name, "#%u", ent & 0xFFFF);
+            else snprintf(name, sizeof name, "%s", (const char *)G2H(base + ent + 2));
+            if (tm_proc_address(dll, name)) continue;
+            if (n < 300) TM_WARN("  still missing: %s!%s", dll, name);
+            n++;
+        }
+    }
+    TM_INFO("main image: %d imports still without implementation after the lifted modules", n);
+}
+
+/* Shims that must win over a lifted export (registered after the modules), e.g. GOG common.dll. */
+__attribute__((weak)) void tm_after_lifted_modules(void) {}
+
 void tm_load_lifted_modules(void) {
     for (const tm_lifted_module *m = tm_lifted_modules; m->dll; m++) {
 #ifndef AC_LAZY_JIT
@@ -608,6 +667,10 @@ void tm_load_lifted_modules(void) {
         uint32_t ok = tm_call_guest(entry, 3, m->base, 1, 0);
         if (!ok) TM_WARN("lifted module %s: DllMain returned FALSE", m->dll);
     }
+    tm_after_lifted_modules();
+    int nd = rebind_data_imports(g_image.image_base);
+    if (nd) TM_INFO("main image: %d imports bound to data exports of lifted modules", nd);
+    report_missing_imports(g_image.image_base);
 }
 
 /* ------------------------------------------------ static TLS */

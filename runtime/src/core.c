@@ -227,6 +227,12 @@ const tm_lifted_module tm_lifted_modules[] = {
     { "bink2w32.dll",    0x18000000u, bk2_recomp_dispatch_table,  &bk2_recomp_dispatch_count },
     { "fmodex.dll",      0x18800000u, fmod_recomp_dispatch_table, &fmod_recomp_dispatch_count },
     { "amd_ags_x86.dll", 0x19000000u, ags_recomp_dispatch_table,  &ags_recomp_dispatch_count },
+    /* GOG build of BioshockHD.exe (Visual C++ 2012): the C++ library of the game's compiler,
+     * copied by the user next to the exe from a Visual C++ 2012 x86 runtime, and GOG's own
+     * Steam API wrapper (Galaxy calls are stubbed in bsi_shims.c). Absent on the Steam build:
+     * load_module then just warns that the file is not in the game directory. */
+    { "msvcp110.dll",    0x19400000u, NULL, NULL },
+    { "common.dll",      0x19800000u, NULL, NULL },
     { NULL, 0, NULL, NULL }
 };
 
