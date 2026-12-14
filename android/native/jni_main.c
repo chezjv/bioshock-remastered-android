@@ -134,6 +134,7 @@ static void *boot(void *arg) {
 }
 
 static void rumble_init(JNIEnv *env, jclass c);
+void tm_wsi_set_render_size(uint32_t w, uint32_t h);
 
 JNIEXPORT void JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeStart(
     JNIEnv *env, jclass c, jstring exe, jstring game, jstring user, jstring temp) {
@@ -147,8 +148,10 @@ JNIEXPORT void JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeStart(
     const char *er = getenv("BSR_RES");
     if (er && *er) {
         int rw = 0, rh = 0;
-        if (sscanf(er, "%dx%d", &rw, &rh) == 2 && rw >= 320 && rh >= 240)
+        if (sscanf(er, "%dx%d", &rw, &rh) == 2 && rw >= 320 && rh >= 240) {
             tm_user32_set_screen(rw, rh);
+            tm_wsi_set_render_size((uint32_t)rw, (uint32_t)rh);
+        }
     }
     char marker[1100], fb[1100];
     snprintf(marker, sizeof marker, "%s/.vk_boot_pending", g_paths[2]);
@@ -218,11 +221,12 @@ JNIEXPORT void JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeSetSur
     ANativeWindow *w = surface ? ANativeWindow_fromSurface(env, surface) : NULL;
     if (w) {
         int ww = ANativeWindow_getWidth(w), hh = ANativeWindow_getHeight(w);
-        ANativeWindow_setBuffersGeometry(w, ww, hh, WINDOW_FORMAT_RGBA_8888);
         const char *er = getenv("BSR_RES");
         int rw = ww, rh = hh;
         if (er && *er) { int tw = 0, th = 0; if (sscanf(er, "%dx%d", &tw, &th) == 2 && tw >= 320 && th >= 240) { rw = tw; rh = th; } }
+        ANativeWindow_setBuffersGeometry(w, rw, rh, WINDOW_FORMAT_RGBA_8888);
         tm_user32_set_screen(rw, rh);
+        tm_wsi_set_render_size((uint32_t)rw, (uint32_t)rh);
         tm_user32_set_fill(1);
         __android_log_print(ANDROID_LOG_INFO, "BioShockRemastered", "surface %dx%d (render %dx%d)", ww, hh, rw, rh);
         int32_t (*set_rate)(ANativeWindow *, float, int8_t) =

@@ -35,6 +35,7 @@
 namespace {
 std::mutex g_mu;
 uint32_t g_screen_w = 1280, g_screen_h = 720;
+uint32_t g_render_w = 0, g_render_h = 0;
 uint32_t g_buf_w = 0, g_buf_h = 0;
 HWND g_handle = nullptr;
 uintptr_t g_generation = 0x1000;
@@ -64,6 +65,19 @@ PFN_vkGetInstanceProcAddr dxvkAndroidGetInstanceProcAddr(void) {
     return entry ? entry : vkGetInstanceProcAddr;
 }
 void tm_wsi_get_screen(uint32_t* w, uint32_t* h) { std::lock_guard<std::mutex> l(g_mu); if (w) *w = g_screen_w; if (h) *h = g_screen_h; }
+void tm_wsi_set_render_size(uint32_t w, uint32_t h) {
+    std::lock_guard<std::mutex> l(g_mu);
+    if (w >= 320 && h >= 240) {
+        g_render_w = w; g_render_h = h;
+        g_screen_w = w; g_screen_h = h;
+#ifdef __ANDROID__
+        if (g_window) {
+            ANativeWindow_setBuffersGeometry(g_window, (int32_t)w, (int32_t)h, WINDOW_FORMAT_RGBA_8888);
+            g_buf_w = w; g_buf_h = h;
+        }
+#endif
+    }
+}
 void* tm_wsi_window_handle(void) { std::lock_guard<std::mutex> l(g_mu); return g_handle; }
 
 #ifdef __ANDROID__
@@ -71,16 +85,34 @@ void* tm_wsi_set_window(ANativeWindow* window) {
     std::lock_guard<std::mutex> l(g_mu);
     if (window == g_window) {
         if (window) {
+            if (g_render_w >= 320 && g_render_h >= 240) {
+                g_screen_w = g_render_w; g_screen_h = g_render_h;
+                ANativeWindow_setBuffersGeometry(window, (int32_t)g_render_w, (int32_t)g_render_h, WINDOW_FORMAT_RGBA_8888);
+                g_buf_w = g_render_w; g_buf_h = g_render_h;
+            } else {
+                g_screen_w = (uint32_t)ANativeWindow_getWidth(window);
+                g_screen_h = (uint32_t)ANativeWindow_getHeight(window);
+                g_buf_w = g_buf_h = 0;
+            }
+        }
+        return g_handle;
+    }
+    if (window) {
+        ANativeWindow_acquire(window);
+        if (g_render_w >= 320 && g_render_h >= 240) {
+            g_screen_w = g_render_w; g_screen_h = g_render_h;
+            ANativeWindow_setBuffersGeometry(window, (int32_t)g_render_w, (int32_t)g_render_h, WINDOW_FORMAT_RGBA_8888);
+            g_buf_w = g_render_w; g_buf_h = g_render_h;
+        } else {
             g_screen_w = (uint32_t)ANativeWindow_getWidth(window);
             g_screen_h = (uint32_t)ANativeWindow_getHeight(window);
             g_buf_w = g_buf_h = 0;
         }
-        return g_handle;
+    } else {
+        g_buf_w = g_buf_h = 0;
     }
-    if (window) { ANativeWindow_acquire(window); g_screen_w = (uint32_t)ANativeWindow_getWidth(window); g_screen_h = (uint32_t)ANativeWindow_getHeight(window); }
     if (g_window) ANativeWindow_release(g_window);
     g_window = window;
-    g_buf_w = g_buf_h = 0;
     // The HWND token stays the same for the life of the process: the swap chain keeps
     // it, and a new surface after a pause must still be "its" window.
     if (window && !g_handle) g_handle = reinterpret_cast<HWND>(++g_generation);
@@ -202,11 +234,24 @@ bool getCurrentDisplayMode(HMONITOR h, WsiMode* m) {
 bool getDesktopDisplayMode(HMONITOR h, WsiMode* m) { return getCurrentDisplayMode(h, m); }
 bool getDisplayMode(HMONITOR h, uint32_t i, WsiMode* m) {
     if (h != monitor() || !m) return false;
-    static constexpr uint32_t modes[][2] = {{960, 540}, {1280, 720}, {1600, 900}, {1920, 1080}};
+    static constexpr uint32_t modes[][2] = {
+        /* 4:3 */
+        {640, 480}, {800, 600}, {960, 720}, {1024, 768}, {1280, 960}, {1440, 1080}, {1600, 1200},
+        /* 3:2 */
+        {1080, 720}, {1440, 960},
+        /* 16:10 */
+        {1152, 720}, {1280, 800}, {1440, 900}, {1920, 1200},
+        /* 16:9 */
+        {960, 540}, {1280, 720}, {1600, 900}, {1920, 1080}
+    };
     std::lock_guard<std::mutex> l(g_mu);
-    uint32_t n = 0;
-    for (auto& md : modes) { if (md[0] > g_screen_w || md[1] > g_screen_h) continue; if (n++ == i) { *m = {md[0], md[1], {60, 1}, 32, false}; return true; } }
-    if (n == i) { *m = {g_screen_w, g_screen_h, {60, 1}, 32, false}; return true; }
+    if (i == 0) { *m = {g_screen_w, g_screen_h, {60, 1}, 32, false}; return true; }
+    uint32_t n = 1;
+    for (auto& md : modes) {
+        if (md[0] == g_screen_w && md[1] == g_screen_h) continue;
+        if (md[0] > g_screen_w || md[1] > g_screen_h) continue;
+        if (n++ == i) { *m = {md[0], md[1], {60, 1}, 32, false}; return true; }
+    }
     return false;
 }
 void getWindowSize(HWND window, uint32_t* w, uint32_t* h) {

@@ -62,6 +62,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
     static native int nativeClearJitCache(String dir);
     static native String nativeVulkanDriverSummary();
 
+    private FrameLayout rootFrame;
     private TextView status, log;
     private SurfaceView gameView;
     Surface surfaceHolderSurface() { return gameView != null ? gameView.getHolder().getSurface() : null; }
@@ -75,6 +76,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
     private static boolean started;
     private boolean surfaceReady, startPending, overlayPinned, resumed;
     private int surfaceW = 1280, surfaceH = 720;
+    private int containerW = 0, containerH = 0;
+    private int activeRenderW = 0, activeRenderH = 0;
+    private String activeAspect = "auto";
 
     private float touchX, touchY;
     private boolean touchDown, touchUpPending;
@@ -111,12 +115,27 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
         S.apply(this, Launcher.get(prefs, "lang"));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         FrameLayout frame = new FrameLayout(this);
+        rootFrame = frame;
+        frame.setBackgroundColor(Color.BLACK);
+        frame.addOnLayoutChangeListener((v, left, top, right, bottom, ol, ot, or, ob) -> {
+            int cw = right - left, ch = bottom - top;
+            if (cw > 0 && ch > 0 && (cw != containerW || ch != containerH)) {
+                containerW = cw;
+                containerH = ch;
+                if (started && activeRenderW > 0 && activeRenderH > 0) {
+                    applySurfaceAspectLayout(activeRenderW, activeRenderH, activeAspect);
+                } else if (launcher != null) {
+                    launcher.refreshResolutionPreview();
+                }
+            }
+        });
         SurfaceView sv = new SurfaceView(this);
         gameView = sv;
         sv.getHolder().addCallback(this);
         sv.setOnTouchListener((v, e) -> {
             if (!started || v.getWidth() <= 0 || v.getHeight() <= 0) return false;
-            float nx = e.getX() / v.getWidth(), ny = e.getY() / v.getHeight();
+            float nx = Math.max(0f, Math.min(1f, e.getX() / v.getWidth()));
+            float ny = Math.max(0f, Math.min(1f, e.getY() / v.getHeight()));
             boolean mouse = (e.getSource() & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE;
             int act = e.getActionMasked();
             if (mouse) {
@@ -153,7 +172,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
             }
             return false;
         });
-        frame.addView(sv, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        frame.addView(sv, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
         touchPad = new TouchPad(this, new TouchPad.Listener() {
             @Override public void onPad(int buttons, int lt, int rt, int lx, int ly, int rx, int ry) {
@@ -163,10 +182,23 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
             }
             @Override public void onTap(float nx, float ny) {
                 if (!started) return;
+                float gx = nx, gy = ny;
+                if (touchPad != null && gameView != null && gameView.getWidth() > 0 && gameView.getHeight() > 0) {
+                    float px = nx * touchPad.getWidth();
+                    float py = ny * touchPad.getHeight();
+                    if (px < gameView.getLeft() || px > gameView.getRight()
+                            || py < gameView.getTop() || py > gameView.getBottom()) {
+                        return;
+                    }
+                    gx = (px - gameView.getLeft()) / (float) gameView.getWidth();
+                    gy = (py - gameView.getTop()) / (float) gameView.getHeight();
+                }
+                gx = Math.max(0f, Math.min(1f, gx));
+                gy = Math.max(0f, Math.min(1f, gy));
                 ui.removeCallbacks(touchPress); ui.removeCallbacks(touchRelease);
-                touchX = nx; touchY = ny;
+                touchX = gx; touchY = gy;
                 touchDown = false; touchUpPending = true;
-                nativeMouse(nx, ny, 0, 0);
+                nativeMouse(gx, gy, 0, 0);
                 ui.postDelayed(touchPress, 55);
             }
         });
@@ -259,6 +291,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
                 touchPad.refreshLabels();
                 launcher.refreshTexts();
                 refreshLauncher();
+            }
+            @Override public String previewResolution() {
+                int[] r = targetResolution();
+                return r[0] + "×" + r[1];
             }
             @Override public void clearJitCache() {
                 File dir = new File(userDir(), "jit-cache");
@@ -613,25 +649,109 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
 
     private void patchBioshockIni(File user, int w, int h) {
         try {
-            File ini = new File(user, "Users/Player/AppData/Roaming/BioshockHD/Bioshock/Bioshock.ini");
-            if (!ini.isFile()) return;
-            String text = new String(java.nio.file.Files.readAllBytes(ini.toPath()), java.nio.charset.StandardCharsets.UTF_8);
-            text = text.replaceAll("(?m)^FullscreenViewportX=\\d+", "FullscreenViewportX=" + w);
-            text = text.replaceAll("(?m)^FullscreenViewportY=\\d+", "FullscreenViewportY=" + h);
-            text = text.replaceAll("(?m)^WindowedViewportX=\\d+", "WindowedViewportX=" + w);
-            text = text.replaceAll("(?m)^WindowedViewportY=\\d+", "WindowedViewportY=" + h);
-            java.nio.file.Files.write(ini.toPath(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            File dir = new File(user, "Users/Player/AppData/Roaming/BioshockHD/Bioshock");
+            File running = new File(dir, "Running.ini");
+            if (running.isFile()) running.delete();
+            File ini = new File(dir, "Bioshock.ini");
+            if (ini.isFile()) {
+                String text = new String(java.nio.file.Files.readAllBytes(ini.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+                text = text.replaceAll("(?m)^FullscreenViewportX=\\d+", "FullscreenViewportX=" + w);
+                text = text.replaceAll("(?m)^FullscreenViewportY=\\d+", "FullscreenViewportY=" + h);
+                text = text.replaceAll("(?m)^WindowedViewportX=\\d+", "WindowedViewportX=" + w);
+                text = text.replaceAll("(?m)^WindowedViewportY=\\d+", "WindowedViewportY=" + h);
+                java.nio.file.Files.write(ini.toPath(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            File shared = new File(dir, "Shared.ini");
+            if (shared.isFile()) {
+                String text = new String(java.nio.file.Files.readAllBytes(shared.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+                text = text.replaceAll("(?m)^ViewportX=\\d+", "ViewportX=" + w);
+                text = text.replaceAll("(?m)^ViewportY=\\d+", "ViewportY=" + h);
+                java.nio.file.Files.write(shared.toPath(), text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
         } catch (Exception ignored) { }
     }
 
-    private int[] targetResolution() {
-        String r = Launcher.get(prefs, "res");
-        int w = Math.max(surfaceW, surfaceH), h = Math.min(surfaceW, surfaceH);
-        if (w <= 0 || h <= 0) { w = 1280; h = 720; }
-        if ("native".equals(r)) return new int[] { w, h };
-        int th = "900p".equals(r) ? 900 : ("540p".equals(r) ? 540 : 720);
-        int tw = Math.max(640, (int) Math.round((double) th * w / h) & ~1);
+    static int[] computeResolution(String resPref, String aspectPref, int dispW, int dispH) {
+        int dw = Math.max(dispW, dispH);
+        int dh = Math.min(dispW, dispH);
+        if (dw <= 0 || dh <= 0) { dw = 1280; dh = 720; }
+        double devRatio = (double) dw / (double) dh;
+        double targetRatio;
+        if ("4_3".equals(aspectPref)) targetRatio = 4.0 / 3.0;
+        else if ("16_10".equals(aspectPref)) targetRatio = 16.0 / 10.0;
+        else if ("16_9".equals(aspectPref)) targetRatio = 16.0 / 9.0;
+        else targetRatio = devRatio;
+
+        if ("native".equals(resPref)) {
+            if ("auto".equals(aspectPref) || "stretch".equals(aspectPref)) {
+                return new int[] { Math.max(320, dw & ~1), Math.max(240, dh & ~1) };
+            }
+            int nw, nh;
+            if (devRatio >= targetRatio) {
+                nh = dh;
+                nw = (int) Math.round(dh * targetRatio);
+            } else {
+                nw = dw;
+                nh = (int) Math.round(dw / targetRatio);
+            }
+            return new int[] {
+                    Math.max(320, Math.min(dw, nw) & ~1),
+                    Math.max(240, Math.min(dh, nh) & ~1)
+            };
+        }
+
+        int th;
+        if ("1080p".equals(resPref)) th = 1080;
+        else if ("900p".equals(resPref)) th = 900;
+        else if ("540p".equals(resPref)) th = 540;
+        else th = 720;
+        int tw = Math.max(320, ((int) Math.round(th * targetRatio)) & ~1);
         return new int[] { tw, th };
+    }
+
+    private int[] displaySize() {
+        int w = containerW > 0 ? containerW : surfaceW;
+        int h = containerH > 0 ? containerH : surfaceH;
+        if (w <= 0 || h <= 0) {
+            android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            w = dm.widthPixels;
+            h = dm.heightPixels;
+        }
+        return new int[] { Math.max(w, h), Math.min(w, h) };
+    }
+
+    private int[] targetResolution() {
+        int[] disp = displaySize();
+        return computeResolution(Launcher.get(prefs, "res"), Launcher.get(prefs, "aspect"), disp[0], disp[1]);
+    }
+
+    private void applySurfaceAspectLayout(int renderW, int renderH, String aspectPref) {
+        if (gameView == null || renderW <= 0 || renderH <= 0) return;
+        int[] disp = displaySize();
+        int cw = disp[0], ch = disp[1];
+        int viewW, viewH;
+        if ("stretch".equals(aspectPref)) {
+            viewW = FrameLayout.LayoutParams.MATCH_PARENT;
+            viewH = FrameLayout.LayoutParams.MATCH_PARENT;
+        } else {
+            double targetRatio = (double) renderW / (double) renderH;
+            double dispRatio = (double) cw / (double) ch;
+            if (Math.abs(dispRatio - targetRatio) < 0.005) {
+                viewW = FrameLayout.LayoutParams.MATCH_PARENT;
+                viewH = FrameLayout.LayoutParams.MATCH_PARENT;
+            } else if (dispRatio > targetRatio) {
+                viewH = ch;
+                viewW = Math.max(1, Math.min(cw, (int) Math.round(ch * targetRatio)));
+            } else {
+                viewW = cw;
+                viewH = Math.max(1, Math.min(ch, (int) Math.round(cw / targetRatio)));
+            }
+        }
+        FrameLayout.LayoutParams cur = (FrameLayout.LayoutParams) gameView.getLayoutParams();
+        if (cur == null || cur.width != viewW || cur.height != viewH || cur.gravity != Gravity.CENTER) {
+            gameView.setLayoutParams(new FrameLayout.LayoutParams(viewW, viewH, Gravity.CENTER));
+        }
+        gameView.getHolder().setFixedSize(renderW, renderH);
     }
 
     void startGame() {
@@ -654,8 +774,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
         if (!envs.contains(";BSR_LANG=")) {
             nativeSetEnv("BSR_LANG", "German".equals(uiLang) ? "german" : "english");
         }
+        String aspectPref = Launcher.get(prefs, "aspect");
         int[] res = targetResolution();
-        nativeSetEnv("BSR_RES", res[0] + "x" + res[1]);
+        activeRenderW = res[0];
+        activeRenderH = res[1];
+        activeAspect = aspectPref;
+        if (!envs.contains(";BSR_RES=")) {
+            nativeSetEnv("BSR_RES", res[0] + "x" + res[1]);
+        }
+        applySurfaceAspectLayout(res[0], res[1], aspectPref);
         nativeSetEnv("BSR_PRESET", Launcher.get(prefs, "preset"));
         patchBioshockIni(userDir(), res[0], res[1]);
 
@@ -734,11 +861,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback, Se
         String nativeDrv = "";
         try { nativeDrv = nativeVulkanDriverSummary(); } catch (Throwable ignored) { }
         String abi = android.os.Build.SUPPORTED_ABIS.length > 0 ? android.os.Build.SUPPORTED_ABIS[0] : "?";
+        int[] res = targetResolution();
         return "=== BioShockRemastered Diagnostics ===\n"
                 + "App: " + ver + " (versionCode=" + code + ", mode=" + (nativeIsLazyJit() ? "Lazy JIT" : "AOT + Lazy JIT") + ")\n"
                 + "Device: " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
                 + " (Android " + android.os.Build.VERSION.RELEASE + ", SDK " + android.os.Build.VERSION.SDK_INT + ", ABI " + abi + ")\n"
-                + "Settings: res=" + Launcher.get(prefs, "res") + " | preset=" + Launcher.get(prefs, "preset")
+                + "Settings: res=" + Launcher.get(prefs, "res") + " (" + res[0] + "x" + res[1] + ") | aspect=" + Launcher.get(prefs, "aspect")
+                + " | preset=" + Launcher.get(prefs, "preset")
                 + " | fps=" + Launcher.get(prefs, "fps") + " | gyro=" + Launcher.get(prefs, "gyro") + " | lang=" + Launcher.get(prefs, "lang") + "\n"
                 + "Vulkan Driver Config: " + drvMode + " | DD-Turnip: " + ddInfo + " | Custom: " + customInfo + "\n"
                 + "Vulkan Driver Native: " + (nativeDrv != null && !nativeDrv.isEmpty() ? nativeDrv : "(not started)") + "\n"

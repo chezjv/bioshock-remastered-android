@@ -40,6 +40,7 @@ final class Launcher {
         void importZip();
         void cancelImport();
         void onLanguageChanged(String lang);
+        String previewResolution();
         void clearJitCache();
         String jitCacheInfo();
         void downloadDdTurnip();
@@ -257,17 +258,18 @@ final class Launcher {
     }
 
     static final String[] SETTING_KEYS = {
-            "lang", "res", "preset", "driver", "fps", "touch",
+            "lang", "res", "aspect", "preset", "driver", "fps", "touch",
             "gyro", "gyro_sens", "gyro_inv", "log"
     };
     static final int[] SETTING_LABELS = {
-            R.string.set_lang, R.string.set_res, R.string.set_preset, R.string.set_driver,
+            R.string.set_lang, R.string.set_res, R.string.set_aspect, R.string.set_preset, R.string.set_driver,
             R.string.set_fps, R.string.set_touch,
             R.string.set_gyro, R.string.set_gyro_sens, R.string.set_gyro_inv, R.string.set_log
     };
     static final String[] SETTING_VALS = {
             "English|German",
-            "720p|900p|native|540p",
+            "720p|1080p|900p|native|540p",
+            "auto|4_3|16_10|16_9|stretch",
             "medium|low|high",
             "auto|turnip|system|custom",
             "60|30",
@@ -278,7 +280,7 @@ final class Launcher {
             "0|1",
     };
     static final int[] SETTING_VAL_LABELS = {
-            R.string.set_lang_vals, R.string.set_res_vals, R.string.set_preset_vals, R.string.set_driver_vals,
+            R.string.set_lang_vals, R.string.set_res_vals, R.string.set_aspect_vals, R.string.set_preset_vals, R.string.set_driver_vals,
             R.string.set_fps_vals, R.string.set_touch_vals,
             R.string.set_gyro_vals, R.string.set_gyro_sens_vals, R.string.set_gyro_inv_vals, R.string.set_log_vals
     };
@@ -299,8 +301,15 @@ final class Launcher {
         }
     }
 
+    private Runnable resRefresh;
+
+    void refreshResolutionPreview() {
+        if (resRefresh != null && "settings".equals(page)) resRefresh.run();
+    }
+
     void showSettings() {
         page = "settings";
+        resRefresh = null;
         panel.removeAllViews();
         View first = null;
         for (int idx = 0; idx < SETTING_KEYS.length; idx++) {
@@ -314,7 +323,10 @@ final class Launcher {
                 String cur = get(prefs, key);
                 int i = 0; for (int k = 0; k < vals.length; k++) if (vals[k].equals(cur)) i = k;
                 String valLabel = labels[Math.min(i, labels.length - 1)];
-                if (key.equals("driver")) {
+                if (key.equals("res")) {
+                    String preview = act.previewResolution();
+                    if (preview != null && !preview.isEmpty()) valLabel = valLabel + " · " + preview;
+                } else if (key.equals("driver")) {
                     if ("turnip".equals(vals[i])) {
                         String dd = act.ddTurnipVersion();
                         valLabel = (dd != null && !dd.isEmpty())
@@ -329,6 +341,7 @@ final class Launcher {
                 }
                 b.setText(S.f(R.string.setting_line, S.t(labelRes), valLabel));
             };
+            if (key.equals("res")) resRefresh = refresh;
             refresh.run();
             b.setOnClickListener(x -> {
                 String cur = get(prefs, key);
@@ -336,7 +349,10 @@ final class Launcher {
                 String next = vals[(i + 1) % vals.length];
                 prefs.edit().putString(key, next).apply();
                 if (key.equals("lang")) act.onLanguageChanged(next);
-                else refresh.run();
+                else {
+                    refresh.run();
+                    if (key.equals("aspect") && resRefresh != null) resRefresh.run();
+                }
             });
             panel.addView(b);
             if (first == null) first = b;

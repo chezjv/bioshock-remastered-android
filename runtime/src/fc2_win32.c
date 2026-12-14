@@ -135,17 +135,33 @@ static void shim_ToAsciiEx(void) {
     if (vk >= 0x20 && vk <= 0x7E && out) { wr16(out, (uint16_t)vk); RET(1, 6); }
     RET(0, 6);
 }
+extern void tm_user32_get_screen(int *w, int *h);
 static void shim_EnumDisplaySettingsA(void) {
     uint32_t mode = ARG(1), dm = ARG(2);
     if (!dm) RET(0, 3);
     int w = 1280, h = 720;
-    if (g_platform.get_display_size) g_platform.get_display_size(&w, &h);
-    static const int modes[][2] = { {1280, 720}, {1920, 1080}, {1024, 768}, {800, 600} };
+    tm_user32_get_screen(&w, &h);
+    if ((w <= 0 || h <= 0) && g_platform.get_display_size) g_platform.get_display_size(&w, &h);
+    static const int modes[][2] = {
+        {640, 480}, {800, 600}, {960, 720}, {1024, 768}, {1280, 960}, {1440, 1080}, {1600, 1200},
+        {1080, 720}, {1440, 960},
+        {1152, 720}, {1280, 800}, {1440, 900}, {1920, 1200},
+        {960, 540}, {1280, 720}, {1600, 900}, {1920, 1080}
+    };
     int mw = w, mh = h;
     if (mode != 0xFFFFFFFFu && mode != 0xFFFFFFFEu) {
-        if (mode == 0) { mw = w; mh = h; }
-        else if (mode <= 4) { mw = modes[mode - 1][0]; mh = modes[mode - 1][1]; }
-        else RET(0, 3);
+        if (mode == 0) {
+            mw = w; mh = h;
+        } else {
+            uint32_t n = 1;
+            int found = 0;
+            for (size_t k = 0; k < sizeof(modes) / sizeof(modes[0]); k++) {
+                if (modes[k][0] == w && modes[k][1] == h) continue;
+                if (modes[k][0] > w || modes[k][1] > h) continue;
+                if (n++ == mode) { mw = modes[k][0]; mh = modes[k][1]; found = 1; break; }
+            }
+            if (!found) RET(0, 3);
+        }
     }
     wr16(dm + 36, 156);      /* dmSize = sizeof(DEVMODEA) */
     wr32(dm + 40, 0x005C0000u); /* DM_BITSPERPEL|DM_PELSWIDTH|DM_PELSHEIGHT|DM_DISPLAYFREQUENCY */

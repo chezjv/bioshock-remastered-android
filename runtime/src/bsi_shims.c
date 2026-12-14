@@ -196,15 +196,45 @@ static void d3d9_get_adapter_ident(void) {
     }
     RET(0, 4);
 }
-static void d3d9_get_adapter_mode_count(void) { RET(1, 3); }
+extern void tm_user32_get_screen(int *w, int *h);
+static const int g_d3d9_std_modes[][2] = {
+    {640, 480}, {800, 600}, {960, 720}, {1024, 768}, {1280, 960}, {1440, 1080}, {1600, 1200},
+    {1080, 720}, {1440, 960},
+    {1152, 720}, {1280, 800}, {1440, 900}, {1920, 1200},
+    {960, 540}, {1280, 720}, {1600, 900}, {1920, 1080}
+};
+static uint32_t d3d9_collect_modes(int out_modes[][2], uint32_t cap) {
+    int sw = 1280, sh = 720;
+    tm_user32_get_screen(&sw, &sh);
+    if (sw < 320 || sh < 240) { sw = 1280; sh = 720; }
+    uint32_t n = 0;
+    if (n < cap) { out_modes[n][0] = sw; out_modes[n][1] = sh; n++; }
+    for (size_t k = 0; k < sizeof(g_d3d9_std_modes) / sizeof(g_d3d9_std_modes[0]) && n < cap; k++) {
+        int mw = g_d3d9_std_modes[k][0], mh = g_d3d9_std_modes[k][1];
+        if (mw == sw && mh == sh) continue;
+        if (mw > sw || mh > sh) continue;
+        out_modes[n][0] = mw; out_modes[n][1] = mh; n++;
+    }
+    return n;
+}
+static void d3d9_get_adapter_mode_count(void) {
+    int m[24][2];
+    RET(d3d9_collect_modes(m, 24), 3);
+}
 static void d3d9_enum_adapter_modes(void) {
-    uint32_t out = ARG(4);
-    if (out) { wr32(out + 0, 1280); wr32(out + 4, 720); wr32(out + 8, 60); wr32(out + 12, 22); }
+    uint32_t idx = ARG(3), out = ARG(4);
+    int m[24][2];
+    uint32_t cnt = d3d9_collect_modes(m, 24);
+    if (idx >= cnt) RET(0x8876086Cu, 5); /* D3DERR_INVALIDCALL */
+    if (out) { wr32(out + 0, (uint32_t)m[idx][0]); wr32(out + 4, (uint32_t)m[idx][1]); wr32(out + 8, 60); wr32(out + 12, 22); }
     RET(0, 5);
 }
 static void d3d9_get_adapter_display_mode(void) {
     uint32_t out = ARG(2);
-    if (out) { wr32(out + 0, 1280); wr32(out + 4, 720); wr32(out + 8, 60); wr32(out + 12, 22); }
+    int sw = 1280, sh = 720;
+    tm_user32_get_screen(&sw, &sh);
+    if (sw < 320 || sh < 240) { sw = 1280; sh = 720; }
+    if (out) { wr32(out + 0, (uint32_t)sw); wr32(out + 4, (uint32_t)sh); wr32(out + 8, 60); wr32(out + 12, 22); }
     RET(0, 3);
 }
 static void d3d9_get_adapter_monitor(void) { RET(1, 2); }

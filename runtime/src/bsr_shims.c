@@ -142,33 +142,43 @@ static void bsr_RemovePropA(void) { char k[96]; prop_key_a(ARG(1), k, sizeof k);
 static void bsr_RemovePropW(void) { char k[96]; prop_key_w(ARG(1), k, sizeof k); RET(prop_rem(ARG(0), k), 2); }
 
 /* ---- USER32 display / misc ---- */
-static void bsr_EnumDisplaySettingsW(void) {
+static void bsr_enum_display_settings_w(int nargs) {
     uint32_t mode = ARG(1), dm = ARG(2);
-    if (!dm) RET(0, 3);
+    if (!dm) RET(0, nargs);
     int sw = 1280, sh = 720; tm_user32_get_screen(&sw, &sh);
-    if (mode != 0xFFFFFFFFu && mode != 0xFFFFFFFEu && mode > 0) RET(0, 3);
+    if (sw < 320 || sh < 240) { sw = 1280; sh = 720; }
+    static const int modes[][2] = {
+        {640, 480}, {800, 600}, {960, 720}, {1024, 768}, {1280, 960}, {1440, 1080}, {1600, 1200},
+        {1080, 720}, {1440, 960},
+        {1152, 720}, {1280, 800}, {1440, 900}, {1920, 1200},
+        {960, 540}, {1280, 720}, {1600, 900}, {1920, 1080}
+    };
+    int mw = sw, mh = sh;
+    if (mode != 0xFFFFFFFFu && mode != 0xFFFFFFFEu) {
+        if (mode == 0) {
+            mw = sw; mh = sh;
+        } else {
+            uint32_t n = 1;
+            int found = 0;
+            for (size_t k = 0; k < sizeof(modes) / sizeof(modes[0]); k++) {
+                if (modes[k][0] == sw && modes[k][1] == sh) continue;
+                if (modes[k][0] > sw || modes[k][1] > sh) continue;
+                if (n++ == mode) { mw = modes[k][0]; mh = modes[k][1]; found = 1; break; }
+            }
+            if (!found) RET(0, nargs);
+        }
+    }
     /* DEVMODEW: dmSize at +68 (220), dmFields at +72, dmBitsPerPel at +168, dmPelsWidth at +172, dmPelsHeight at +176, dmDisplayFrequency at +184 */
     wr16(dm + 68, 220);
     wr32(dm + 72, 0x001C0000u | 0x00400000u);
     wr32(dm + 168, 32);
-    wr32(dm + 172, (uint32_t)sw);
-    wr32(dm + 176, (uint32_t)sh);
+    wr32(dm + 172, (uint32_t)mw);
+    wr32(dm + 176, (uint32_t)mh);
     wr32(dm + 184, 60);
-    RET(1, 3);
+    RET(1, nargs);
 }
-static void bsr_EnumDisplaySettingsExW(void) {
-    uint32_t mode = ARG(1), dm = ARG(2);
-    if (!dm) RET(0, 4);
-    int sw = 1280, sh = 720; tm_user32_get_screen(&sw, &sh);
-    if (mode != 0xFFFFFFFFu && mode != 0xFFFFFFFEu && mode > 0) RET(0, 4);
-    wr16(dm + 68, 220);
-    wr32(dm + 72, 0x001C0000u | 0x00400000u);
-    wr32(dm + 168, 32);
-    wr32(dm + 172, (uint32_t)sw);
-    wr32(dm + 176, (uint32_t)sh);
-    wr32(dm + 184, 60);
-    RET(1, 4);
-}
+static void bsr_EnumDisplaySettingsW(void) { bsr_enum_display_settings_w(3); }
+static void bsr_EnumDisplaySettingsExW(void) { bsr_enum_display_settings_w(4); }
 static void bsr_ChangeDisplaySettingsExW(void) { RET(0, 5); }
 static void bsr_MapVirtualKeyW(void) {
     uint32_t code = ARG(0), map = ARG(1);
