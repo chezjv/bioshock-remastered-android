@@ -909,8 +909,92 @@ CTX_SET_SHADER(ctx_HSSetShader, HSSetShader, ID3D11HullShader)
 CTX_SET_SHADER(ctx_DSSetShader, DSSetShader, ID3D11DomainShader)
 CTX_SET_SHADER(ctx_CSSetShader, CSSetShader, ID3D11ComputeShader)
 static inline void draw_audio_yield(void) { static uint32_t c; if ((++c & 15u) == 0) tm_machine_yield(); }
-static void ctx_DrawIndexed(void) { if (g_sprite_log) sprite_probe(N<ID3D11DeviceContext>(ARG(0)), ARG(1)); CAP_DRAW("DrawIndexed"); lazy_pre_draw(LAZY_INDEXED, ARG(1), ARG(2), (INT)ARG(3), 1, 0); N<ID3D11DeviceContext>(ARG(0))->DrawIndexed(ARG(1), ARG(2), (INT)ARG(3)); draw_audio_yield(); RET(0, 4); }
-static void ctx_Draw(void) { CAP_DRAW("Draw"); lazy_pre_draw(LAZY_DRAW, ARG(1), ARG(2), 0, 1, 0); N<ID3D11DeviceContext>(ARG(0))->Draw(ARG(1), ARG(2)); draw_audio_yield(); RET(0, 3); }
+// ---- BSR_DIAG_VIDEO=1 (diagnostics) ----------------------------------------------------
+// The movie player maps a dynamic texture with WRITE_DISCARD, lets BinkCopyToBuffer fill it
+// and draws it with VSMain/PSMain. Logs what the game left in such a texture at Unmap and
+// the state of the draws that sample it (the first eight of each, then one in 120).
+extern "C" int tm_map_peek(uint32_t res, uint32_t sub, uint32_t* gbuf, uint32_t* total);
+static int g_vid_diag = -1;
+static ID3D11Resource* g_vid_tex;      // last dynamic texture the game unmapped (compared only, never used)
+static uint32_t g_vid_unmaps, g_vid_draws;
+static inline bool vid_diag_on(void) { if (g_vid_diag < 0) { const char* e = getenv("BSR_DIAG_VIDEO"); g_vid_diag = e && *e == '1'; } return g_vid_diag != 0; }
+static void vid_diag_unmap(ID3D11Resource* r, uint32_t gres, uint32_t sub) {
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN; r->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return;
+    D3D11_TEXTURE2D_DESC td{}; static_cast<ID3D11Texture2D*>(r)->GetDesc(&td);
+    if (td.Usage != D3D11_USAGE_DYNAMIC) return;
+    g_vid_tex = r;
+    uint32_t n = g_vid_unmaps++;
+    if (n >= 8 && n % 120) return;
+    uint32_t gbuf = 0, total = 0;
+    if (!tm_map_peek(gres, sub, &gbuf, &total) || !gbuf) { TM_INFO("video diag: unmap #%u of tex %08X %ux%u fmt %u: no staging buffer", n, gres, td.Width, td.Height, (unsigned)td.Format); return; }
+    const uint8_t* p = (const uint8_t*)G2H(gbuf);
+    uint32_t pitch = td.Height ? total / td.Height : 0;
+    uint32_t samples = 0, lit = 0, mx = 0, amin = 255, amax = 0, centre[4] = {};
+    if (td.Width && pitch >= td.Width * 4) {
+        for (uint32_t y = 0; y < td.Height; y += 8) for (uint32_t x = 0; x < td.Width; x += 8) {
+            const uint8_t* q = p + (size_t)y * pitch + (size_t)x * 4;
+            uint32_t m = q[0] > q[1] ? q[0] : q[1]; if (q[2] > m) m = q[2];
+            samples++; if (m > 8) lit++; if (m > mx) mx = m; if (q[3] < amin) amin = q[3]; if (q[3] > amax) amax = q[3];
+        }
+        const uint8_t* c = p + (size_t)(td.Height / 2) * pitch + (size_t)(td.Width / 2) * 4;
+        for (int i = 0; i < 4; i++) centre[i] = c[i];
+    }
+    TM_INFO("video diag: unmap #%u tex %08X %ux%u fmt %u bind %X, %u bytes (pitch %u): %u of %u sampled pixels lit, max %u, alpha %u..%u, centre %02X %02X %02X %02X, frame %u, from guest %08X",
+            n, gres, td.Width, td.Height, (unsigned)td.Format, td.BindFlags, total, pitch, lit, samples, mx, amin, amax, centre[0], centre[1], centre[2], centre[3], tm_gfx_present_count(), g_cur_func);
+}
+static void vid_diag_draw(ID3D11DeviceContext* c, const char* what, uint32_t count, uint32_t start) {
+    ID3D11ShaderResourceView* srv = nullptr; c->PSGetShaderResources(0, 1, &srv);
+    if (!srv) return;
+    ID3D11Resource* r = nullptr; srv->GetResource(&r);
+    D3D11_SHADER_RESOURCE_VIEW_DESC svd{}; srv->GetDesc(&svd); srv->Release();
+    bool hit = r == g_vid_tex; if (r) r->Release();
+    if (!hit) return;
+    uint32_t n = g_vid_draws++;
+    if (n >= 8 && n % 120) return;
+    char line[900]; int o = 0;
+    o += snprintf(line + o, sizeof line - o, "%s(%u, %u) srv fmt %u mips %u", what, count, start, (unsigned)svd.Format, svd.Texture2D.MipLevels);
+    D3D11_VIEWPORT vp[4]; UINT nvp = 4; c->RSGetViewports(&nvp, vp);
+    if (nvp) o += snprintf(line + o, sizeof line - o, " | vp %g,%g %gx%g z %g..%g", vp[0].TopLeftX, vp[0].TopLeftY, vp[0].Width, vp[0].Height, vp[0].MinDepth, vp[0].MaxDepth);
+    ID3D11RenderTargetView* rtv = nullptr; ID3D11DepthStencilView* dsv = nullptr; c->OMGetRenderTargets(1, &rtv, &dsv);
+    if (rtv) { ID3D11Resource* rr = nullptr; rtv->GetResource(&rr); D3D11_RESOURCE_DIMENSION d = D3D11_RESOURCE_DIMENSION_UNKNOWN; if (rr) rr->GetType(&d);
+        if (rr && d == D3D11_RESOURCE_DIMENSION_TEXTURE2D) { D3D11_TEXTURE2D_DESC td{}; static_cast<ID3D11Texture2D*>(rr)->GetDesc(&td); o += snprintf(line + o, sizeof line - o, " | rt %ux%u fmt %u", td.Width, td.Height, (unsigned)td.Format); }
+        if (rr) rr->Release(); rtv->Release(); }
+    else o += snprintf(line + o, sizeof line - o, " | NO render target");
+    o += snprintf(line + o, sizeof line - o, " dsv %d", dsv ? 1 : 0); if (dsv) dsv->Release();
+    ID3D11BlendState* bs = nullptr; FLOAT bf[4]; UINT mask = 0; c->OMGetBlendState(&bs, bf, &mask);
+    if (bs) { D3D11_BLEND_DESC bd; bs->GetDesc(&bd); auto& t = bd.RenderTarget[0];
+        o += snprintf(line + o, sizeof line - o, " | blend %d src %d dst %d srcA %d dstA %d wmask %X smask %X", t.BlendEnable, t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha, t.RenderTargetWriteMask, mask); bs->Release(); }
+    else o += snprintf(line + o, sizeof line - o, " | blend default smask %X", mask);
+    ID3D11DepthStencilState* dss = nullptr; UINT sref = 0; c->OMGetDepthStencilState(&dss, &sref);
+    if (dss) { D3D11_DEPTH_STENCIL_DESC dd; dss->GetDesc(&dd); o += snprintf(line + o, sizeof line - o, " | depth test %d write %d func %d stencil %d", dd.DepthEnable, dd.DepthWriteMask, dd.DepthFunc, dd.StencilEnable); dss->Release(); }
+    ID3D11RasterizerState* rs = nullptr; c->RSGetState(&rs);
+    if (rs) { D3D11_RASTERIZER_DESC rd; rs->GetDesc(&rd); o += snprintf(line + o, sizeof line - o, " | cull %d ccw %d clip %d scissor %d", rd.CullMode, rd.FrontCounterClockwise, rd.DepthClipEnable, rd.ScissorEnable);
+        if (rd.ScissorEnable) { D3D11_RECT sc[4]; UINT ns = 4; c->RSGetScissorRects(&ns, sc); if (ns) o += snprintf(line + o, sizeof line - o, " rect %ld,%ld-%ld,%ld", (long)sc[0].left, (long)sc[0].top, (long)sc[0].right, (long)sc[0].bottom); }
+        rs->Release(); }
+    ID3D11VertexShader* vs = nullptr; ID3D11PixelShader* ps = nullptr; c->VSGetShader(&vs, nullptr, nullptr); c->PSGetShader(&ps, nullptr, nullptr);
+    { std::lock_guard<std::mutex> l(g_reg_mu); auto iv = g_shader_code.find(vs); auto ip = g_shader_code.find(ps);
+      o += snprintf(line + o, sizeof line - o, " | vs %d B ps %d B", iv != g_shader_code.end() ? (int)iv->second.size() : -1, ip != g_shader_code.end() ? (int)ip->second.size() : -1); }
+    if (vs) vs->Release(); if (ps) ps->Release();
+    D3D11_PRIMITIVE_TOPOLOGY topo; c->IAGetPrimitiveTopology(&topo);
+    o += snprintf(line + o, sizeof line - o, " | topo %d vb0 %08X stride %u off %u", (int)topo, g_ia_vb[0].buf, g_ia_vb[0].stride, g_ia_vb[0].offset);
+    TM_INFO("video diag: draw #%u %s", n, line);
+    uint32_t gbuf = 0, total = 0, st = g_ia_vb[0].stride;
+    if (g_ia_vb[0].buf && st >= 8 && tm_map_peek(g_ia_vb[0].buf, 0, &gbuf, &total) && gbuf) {
+        o = 0; line[0] = 0;
+        for (uint32_t v = 0; v < 4 && v < count; v++) {
+            uint64_t off = (uint64_t)g_ia_vb[0].offset + (uint64_t)(start + v) * st;
+            if (off + st > total) break;
+            const float* f = (const float*)((const uint8_t*)G2H(gbuf) + off);
+            o += snprintf(line + o, sizeof line - o, " [");
+            for (uint32_t k = 0; k < st / 4 && k < 6; k++) o += snprintf(line + o, sizeof line - o, "%s%.4g", k ? " " : "", (double)f[k]);
+            o += snprintf(line + o, sizeof line - o, "]");
+        }
+        TM_INFO("video diag: draw #%u vertices%s", n, line);
+    }
+}
+static void ctx_DrawIndexed(void) { if (g_vid_tex) vid_diag_draw(N<ID3D11DeviceContext>(ARG(0)), "DrawIndexed", ARG(1), ARG(2)); if (g_sprite_log) sprite_probe(N<ID3D11DeviceContext>(ARG(0)), ARG(1)); CAP_DRAW("DrawIndexed"); lazy_pre_draw(LAZY_INDEXED, ARG(1), ARG(2), (INT)ARG(3), 1, 0); N<ID3D11DeviceContext>(ARG(0))->DrawIndexed(ARG(1), ARG(2), (INT)ARG(3)); draw_audio_yield(); RET(0, 4); }
+static void ctx_Draw(void) { if (g_vid_tex) vid_diag_draw(N<ID3D11DeviceContext>(ARG(0)), "Draw", ARG(1), ARG(2)); CAP_DRAW("Draw"); lazy_pre_draw(LAZY_DRAW, ARG(1), ARG(2), 0, 1, 0); N<ID3D11DeviceContext>(ARG(0))->Draw(ARG(1), ARG(2)); draw_audio_yield(); RET(0, 3); }
 static void ctx_DrawIndexedInstanced(void) { CAP_DRAW("DrawIndexedInstanced"); lazy_pre_draw(LAZY_INDEXED, ARG(1), ARG(3), (INT)ARG(4), ARG(2), ARG(5)); N<ID3D11DeviceContext>(ARG(0))->DrawIndexedInstanced(ARG(1), ARG(2), ARG(3), (INT)ARG(4), ARG(5)); draw_audio_yield(); RET(0, 6); }
 static void ctx_DrawInstanced(void) { CAP_DRAW("DrawInstanced"); lazy_pre_draw(LAZY_DRAW, ARG(1), ARG(3), 0, ARG(2), ARG(4)); N<ID3D11DeviceContext>(ARG(0))->DrawInstanced(ARG(1), ARG(2), ARG(3), ARG(4)); draw_audio_yield(); RET(0, 5); }
 static void ctx_DrawAuto(void) { CAP_DRAW("DrawAuto"); lazy_pre_draw(LAZY_UNKNOWN, 0, 0, 0, 0, 0); N<ID3D11DeviceContext>(ARG(0))->DrawAuto(); RET(0, 1); }
@@ -1228,6 +1312,7 @@ static void ctx_Unmap(void) {
         TM_WARN("ctx_Unmap NULL c=%p r=%p (gobj=%08X sub=%u from %08X)", (void*)c, (void*)r, ARG(1), ARG(2), g_cur_func);
         RET(0, 3);
     }
+    if (vid_diag_on()) vid_diag_unmap(r, ARG(1), ARG(2));
     tm_map_flush(ARG(1), ARG(2));
     c->Unmap(r, ARG(2));
     RET(0, 3);
@@ -2148,6 +2233,14 @@ extern "C" void tm_map_flush(uint32_t res, uint32_t sub) {
     if (m.write && m.host && m.gbuf) { memcpy(m.host, G2H(m.gbuf), m.total); g_stats.bytes_out += m.total; g_stats.note(res, m.total, m.total); }
     m.host = nullptr;
     if (!m.persistent) { tm_gfree(m.gbuf); g_maps.erase(it); }
+}
+// Diagnostics: the staging buffer of a mapped (or persistently mirrored) subresource.
+extern "C" int tm_map_peek(uint32_t res, uint32_t sub, uint32_t* gbuf, uint32_t* total) {
+    std::lock_guard<std::mutex> l(g_map_mu);
+    auto it = g_maps.find(map_key(res, sub));
+    if (it == g_maps.end() || !it->second.gbuf) return 0;
+    *gbuf = it->second.gbuf; *total = it->second.total;
+    return 1;
 }
 // The resource was written on the GPU side (UpdateSubresource / Copy*): a kept
 // staging copy no longer mirrors it, so the next NO_OVERWRITE map re-reads it.
