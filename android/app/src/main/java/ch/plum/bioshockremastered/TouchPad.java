@@ -33,6 +33,7 @@ public class TouchPad extends View {
     /* Keyboard keys on the touch pad: -(Windows virtual key). F8 / F9 are the game's QuickSave / QuickLoad.
      * They fire after a hold of KEY_HOLD_MS, so a stray touch neither overwrites the quick save nor loads it. */
     static final int KEY_HOLD_MS = 450;
+    static final int KEY_GAME = 0x100;      /* runtime flag: a key for the game, not one of the F8..F12 diagnostics */
     static final int KEY_F8 = -0x77, KEY_F9 = -0x78;
 
     static final class Btn {
@@ -216,8 +217,8 @@ public class TouchPad extends View {
                     final Btn kb = b; final int held = b.pointer;
                     postDelayed(new Runnable() { @Override public void run() {
                         if (kb.pointer != held || !kb.keyDown) return;      /* released before the hold elapsed */
-                        MainActivity.nativeKey(-kb.bit, true);
-                        postDelayed(new Runnable() { @Override public void run() { MainActivity.nativeKey(-kb.bit, false); } }, 150);
+                        MainActivity.nativeKey(-kb.bit | KEY_GAME, true);
+                        postDelayed(new Runnable() { @Override public void run() { MainActivity.nativeKey(-kb.bit | KEY_GAME, false); } }, 150);
                     } }, KEY_HOLD_MS);
                 }
                 b.keyDown = down;
