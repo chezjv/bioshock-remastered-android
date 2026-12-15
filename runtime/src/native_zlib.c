@@ -114,6 +114,42 @@ static void nz_inflate(void) {
     RETC(r);
 }
 
+/* Scaleform's reader for zlib blocks inside a movie (lossless bitmaps):
+ *     void read_zlib(ecx = reader { ?, ctx, read(buf, n, ctx), ... }, edx = destination, [esp+4] = size)
+ * It reads the file one byte at a time because it does not know where the block ends, and each byte costs
+ * five virtual calls on the archive. When the reader is the game's FArchive one, read blocks instead, and
+ * put the archive back right after the last byte the block used. */
+#define NZ_READZ       0x10E65430u
+#define NZ_AR_READ     0x10BD5FF0u        /* read callback over an FArchive: ctx = archive */
+#define AR_TELL        0x38u              /* FArchive vtable */
+#define AR_SEEK        0x4Cu
+#define NZ_CHUNK       16384u
+
+static void nz_read_zlib(void) {
+    uint32_t rdr = g_ecx, dst = g_edx, size = ARG(0);
+    uint32_t ar = rd32(rdr + 4), read = rd32(rdr + 8);
+    uint32_t buf = tm_galloc(NZ_CHUNK);
+    z_stream z; memset(&z, 0, sizeof z);
+    if (!buf || inflateInit(&z) != Z_OK) { TM_WARN("native zlib: out of memory"); if (buf) tm_gfree(buf); RETC(0); }
+    /* any other reader cannot be put back: feed it byte by byte, as the game does */
+    uint32_t step = read == NZ_AR_READ ? NZ_CHUNK : 1u, pos = 0;
+    if (step > 1) pos = tm_call_guest_this(rd32(rd32(ar) + AR_TELL), ar, 0);
+    z.next_out = (Bytef *)G2H(dst); z.avail_out = size;
+    int r = Z_OK;
+    while (r == Z_OK) {
+        uint32_t n = tm_call_guest(read, 3, buf, step, ar);
+        if ((int32_t)n <= 0 || n > step) { r = Z_BUF_ERROR; break; }
+        z.next_in = (Bytef *)G2H(buf); z.avail_in = n;
+        r = inflate(&z, Z_SYNC_FLUSH);
+    }
+    if (step > 1) tm_call_guest_this(rd32(rd32(ar) + AR_SEEK), ar, 1, pos + (uint32_t)z.total_in);
+    if (r != Z_STREAM_END) TM_WARN("native zlib: movie block of %u bytes: inflate returned %d (%s)", size, r, z.msg ? z.msg : "");
+    inflateEnd(&z);
+    tm_gfree(buf);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    RETC(0);
+}
+
 /* Before ac_jit_init: the cached translation of inflate() must not be loaded in front of the override. */
 void tm_native_zlib_install(uint32_t image_base) {
     static const uint8_t sig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x44, 0x8B, 0xC1 };
@@ -125,6 +161,12 @@ void tm_native_zlib_install(uint32_t image_base) {
     if (g_nz_msg) memcpy(G2H(g_nz_msg), msg, sizeof msg);
     ac_jit_set_uncached_range(NZ_INFLATE, NZ_INFLATE + 1);
     tm_add_override_lockfree(NZ_INFLATE, nz_inflate);
+    static const uint8_t sig2[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x40 };
+    static const uint8_t sig3[] = { 0x55, 0x8B, 0xEC, 0x53, 0x8B, 0x5D, 0x10, 0x56, 0x8B, 0x03 };
+    if (!memcmp(G2H(NZ_READZ), sig2, sizeof sig2) && !memcmp(G2H(NZ_AR_READ), sig3, sizeof sig3)) {
+        ac_jit_set_uncached_range(NZ_READZ, NZ_READZ + 1);
+        tm_add_override_lockfree(NZ_READZ, nz_read_zlib);
+    }
     TM_INFO("native zlib: inflate() at %08X runs on the system zlib %s", NZ_INFLATE, zlibVersion());
 }
 #endif
