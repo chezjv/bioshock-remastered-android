@@ -2106,16 +2106,32 @@ std::unordered_map<uint64_t, MapRec> g_maps;
 std::mutex g_map_mu;
 inline uint64_t map_key(uint32_t res, uint32_t sub) { return ((uint64_t)res << 32) | sub; }
 struct LazyBuf { uint32_t res; MapRec* rec; };
-const int LAZY_MAX = 1024;                            // a fixed array: draws read it without the lock
+const int LAZY_MAX = 1024;                            // fixed arrays: draws read them without the lock
 LazyBuf g_lazy[LAZY_MAX];
+// Every draw asks, for each bound vertex buffer and for the index buffer, whether it is
+// lazy; most are static and are not. With 348 entries a linear search of g_lazy took
+// 17 % of the render thread, so the lookup goes through an open-addressing index of
+// g_lazy (at most a quarter full; rebuilt when an entry leaves, which is rare).
+const uint32_t LAZY_HASH = 4096;
+LazyBuf g_lazy_h[LAZY_HASH];
+inline uint32_t lazy_slot(uint32_t res) { return (res * 2654435761u) >> 20; }
+inline void lazy_index(uint32_t res, MapRec* rec) {
+    uint32_t i = lazy_slot(res);
+    while (g_lazy_h[i].res) i = (i + 1) & (LAZY_HASH - 1);
+    g_lazy_h[i].rec = rec; g_lazy_h[i].res = res;
+}
 inline void lazy_remove(uint32_t res) {
-    for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) { g_lazy[i] = g_lazy[--g_lazy_count]; break; }
+    bool found = false;
+    for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) { g_lazy[i] = g_lazy[--g_lazy_count]; found = true; break; }
+    if (!found) return;
+    memset(g_lazy_h, 0, sizeof g_lazy_h);
+    for (int k = 0; k < g_lazy_count; k++) lazy_index(g_lazy[k].res, g_lazy[k].rec);
 }
 int g_lazy_enabled = -1;
 const uint32_t LAZY_MIN_BYTES = 64 * 1024;
 
 inline MapRec* lazy_find(uint32_t res) {
-    for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) return g_lazy[i].rec;
+    for (uint32_t i = lazy_slot(res); g_lazy_h[i].res; i = (i + 1) & (LAZY_HASH - 1)) if (g_lazy_h[i].res == res) return g_lazy_h[i].rec;
     return nullptr;
 }
 void lazy_copy(MapRec& m, uint64_t lo, uint64_t hi, int whole_reason = -1) {
@@ -2221,7 +2237,7 @@ extern "C" uint32_t tm_map_begin(uint32_t res, uint32_t sub, void* host, uint32_
     m.valid = true;
     if (g_lazy_enabled < 0) { const char* e = getenv("TM_MAP_LAZY"); g_lazy_enabled = !(e && *e == '0'); }
     bool want_lazy = g_lazy_enabled && (is_buffer & 2) && append && sub == 0 && total >= LAZY_MIN_BYTES;
-    if (want_lazy && !m.lazy && g_lazy_count < LAZY_MAX) { g_lazy[g_lazy_count].res = res; g_lazy[g_lazy_count].rec = &m; g_lazy_count++; m.lazy = true; }
+    if (want_lazy && !m.lazy && g_lazy_count < LAZY_MAX) { g_lazy[g_lazy_count].res = res; g_lazy[g_lazy_count].rec = &m; g_lazy_count++; lazy_index(res, &m); m.lazy = true; }
     if (!want_lazy && m.lazy) {                       // falls back to copy-at-Unmap
         lazy_remove(res);
         m.lazy = false; m.dirty = false;
