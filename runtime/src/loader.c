@@ -379,6 +379,23 @@ recomp_func_t recomp_lookup_import(uint32_t va) {
 static uint32_t le32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
+/* bink2w32.dll has three versions of its audio transform (tables of ten functions) and picks one from
+ * CPUID: SSE3, SSE, plain. In the plain-SSE version two functions (10030BE0 and 10030D00) emulate
+ * ADDSUBPS with the sign mask on the wrong lanes, so real and imaginary parts are swapped in sign and
+ * every soundtrack crackles. No PC of the last twenty years takes that path, but our CPUID reports SSE2
+ * without SSE3 and does. Point the SSE table at the plain functions, which give the same output as the
+ * SSE3 ones bit for bit. BSR_NO_BINKFIX=1 leaves the DLL alone. */
+static void bink_audio_fix(uint32_t base, uint32_t size) {
+    static const uint32_t plain[10] = { 0x2E540, 0x2E880, 0x2EBC0, 0x2F1A0, 0x2F770, 0x2FC80, 0x30050, 0x30130, 0x301F0, 0x303F0 };
+    static const uint32_t sse[10]   = { 0x30AC0, 0x30BE0, 0x30D00, 0x30E10, 0x31130, 0x30FF0, 0x312A0, 0x31300, 0x30F20, 0x31360 };
+    const char *e = getenv("BSR_NO_BINKFIX");
+    if ((e && *e && strcmp(e, "0")) || size < 0x3B3B0u) return;
+    for (int i = 0; i < 10; i++)
+        if (rd32(base + 0x3B360u + 4u * i) != base + plain[i] || rd32(base + 0x3B388u + 4u * i) != base + sse[i]) return;
+    for (int i = 0; i < 10; i++) wr32(base + 0x3B388u + 4u * i, base + plain[i]);
+    TM_INFO("guest fix: Bink's SSE audio transform (wrong signs in the DLL) replaced by the plain one");
+}
+
 /* BSR_POKE=<va hex>:<hex bytes>[,<va>:<bytes>...] (diagnostics): write bytes into the guest data of
  * an image once it is mapped and relocated, e.g. to swap entries of a table of function pointers.
  * Not for code: translations of guest code are cached. */
@@ -614,6 +631,7 @@ static uint32_t load_module(const tm_lifted_module *m) {
 #ifdef AC_LAZY_JIT
     ac_jit_add_image(base, (const uint8_t *)G2H(base), size);
 #endif
+    if (!strcasecmp(m->dll, "bink2w32.dll")) bink_audio_fix(base, size);
     tm_apply_pokes(base, size);
     /* exports of the DLL = the lifted functions behind the main image's imports */
     int nexp = 0, nmiss = 0;

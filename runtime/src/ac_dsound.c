@@ -617,7 +617,6 @@ static void b_Unlock(void) {
         for (uint32_t i = 0; i < n1 && i < 65536; i++) nz += rd8(p1 + i) != 0;
         if (n++ < 40) TM_INFO("DirectSound: Unlock %08X %u bytes, %u non-zero", ARG(0), n1, nz);
     }
-    tm_bink_selftest_poll();
     RET(DS_OK, 5);
 }
 static void b_Restore(void) { RET(DS_OK, 1); }

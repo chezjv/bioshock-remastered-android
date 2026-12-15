@@ -271,7 +271,6 @@ void tm_input_pad(int connected, uint32_t buttons, int lt, int rt, int lx, int l
 void tm_input_key(int vk, int down);
 void tm_apply_pokes(uint32_t base, uint32_t size);   /* BSR_POKE (diagnostics) */
 void tm_native_zlib_install(uint32_t image_base);    /* native_zlib.c */
-void tm_bink_selftest_poll(void);                    /* BSR_BINK_SELFTEST (diagnostics) */
 int  tm_input_pad_get(uint8_t *xinput_state16);
 void tm_input_pad_slot(int pad, int connected, uint32_t buttons, int lt, int rt, int lx, int ly, int rx, int ry);
 int  tm_input_pad_get_slot(int pad, uint8_t *xinput_state16);
