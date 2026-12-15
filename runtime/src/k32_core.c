@@ -590,8 +590,60 @@ static int is_signaled(tm_object *o) {
 #define WAIT_TIMEOUT 0x102u
 #define WAIT_FAILED 0xFFFFFFFFu
 
+/* TM_WAIT_LOG=<part of a thread name, or "all">: where do threads block? Every wait, Sleep and
+ * contended EnterCriticalSection is added up per thread and per guest return address; every
+ * 5 s a thread whose name matches logs the totals of that period. Diagnostics only. */
+#include <sys/prctl.h>
+static int g_waitlog = -1;
+static char g_waitlog_filter[32];
+typedef struct { uint32_t ret, obj, arg, n; uint8_t kind; uint64_t total, max; } tm_waitstat;
+#define WAITSTATS 24
+static __thread tm_waitstat t_ws[WAITSTATS];
+static __thread uint64_t t_ws_last;
+static int tm_waitlog_on(void) {
+    if (__builtin_expect(g_waitlog < 0, 0)) {
+        const char *e = getenv("TM_WAIT_LOG");
+        if (e && *e && strcmp(e, "0")) { snprintf(g_waitlog_filter, sizeof g_waitlog_filter, "%s", e); g_waitlog = 1; }
+        else g_waitlog = 0;
+    }
+    return g_waitlog;
+}
+static void tm_waitlog_add(int kind, uint32_t ret, uint32_t obj, uint32_t arg, uint64_t t0) {
+    uint64_t now = tm_now_ns(), d = now - t0;
+    tm_waitstat *s = &t_ws[WAITSTATS - 1];
+    for (int i = 0; i < WAITSTATS; i++) {
+        if (!t_ws[i].n || (t_ws[i].kind == kind && t_ws[i].ret == ret)) { s = &t_ws[i]; break; }
+    }
+    if (!s->n) { s->kind = (uint8_t)kind; s->ret = ret; s->total = s->max = 0; }
+    s->n++; s->obj = obj; s->arg = arg; s->total += d;
+    if (d > s->max) s->max = d;
+    if (!t_ws_last) t_ws_last = now;
+    if (now - t_ws_last < 5000000000ull) return;
+    char name[20] = "";
+    prctl(PR_GET_NAME, name, 0, 0, 0);
+    if (!strcmp(g_waitlog_filter, "all") || strstr(name, g_waitlog_filter)) {
+        for (int i = 0; i < WAITSTATS && t_ws[i].n; i++) {
+            if (t_ws[i].total < 20000000ull) continue;
+            TM_INFO("wait: %s %c ret=%08X obj=%08X arg=%u n=%u total=%u ms max=%u ms over %u ms", name, t_ws[i].kind,
+                    t_ws[i].ret, t_ws[i].obj, t_ws[i].arg, t_ws[i].n, (unsigned)(t_ws[i].total / 1000000),
+                    (unsigned)(t_ws[i].max / 1000000), (unsigned)((now - t_ws_last) / 1000000));
+        }
+    }
+    memset(t_ws, 0, sizeof t_ws);
+    t_ws_last = now;
+}
+
 extern int tm_machine_held(void);
+static uint32_t tm_wait_multiple_impl(uint32_t n, const uint32_t *hs, int all, uint32_t ms);
 uint32_t tm_wait_multiple(uint32_t n, const uint32_t *hs, int all, uint32_t ms) {
+    if (!tm_waitlog_on()) return tm_wait_multiple_impl(n, hs, all, ms);
+    uint64_t t0 = tm_now_ns();
+    uint32_t ret = rd32(g_esp), h0 = n ? hs[0] : 0;
+    uint32_t r = tm_wait_multiple_impl(n, hs, all, ms);
+    tm_waitlog_add(r == WAIT_TIMEOUT ? 'T' : 'W', ret, h0, ms, t0);   /* T: timed out, W: woken */
+    return r;
+}
+static uint32_t tm_wait_multiple_impl(uint32_t n, const uint32_t *hs, int all, uint32_t ms) {
     tm_object *objs[64];
     if (n == 0 || n > 64) return WAIT_FAILED;
     for (uint32_t i = 0; i < n; i++) {
@@ -693,6 +745,7 @@ static void cs_enter(uint32_t cs) {
         return;
     }
     uint32_t *waiters_p = (uint32_t *)G2H(cs + 16);
+    uint64_t wl0 = tm_waitlog_on() ? tm_now_ns() : 0;
     for (;;) {
         zero = 0;
         if (__atomic_compare_exchange_n(owner_p, &zero, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
@@ -716,6 +769,7 @@ static void cs_enter(uint32_t cs) {
         tm_sync_unlock();
         if (held) tm_machine_lock();
     }
+    if (wl0) tm_waitlog_add('C', rd32(g_esp), cs, 0, wl0);
     wr32(cs + 8, 1);
     wr32(cs + 4, 0);
 }
@@ -822,9 +876,11 @@ static void shim_Sleep(void) {
     uint32_t ms = ARG(0);
     int held = tm_machine_held();
     if (ms == 0) { if (held) tm_machine_yield(); else sched_yield(); RET(0, 1); }
+    uint64_t wl0 = tm_waitlog_on() ? tm_now_ns() : 0;
     if (held) tm_machine_unlock();
     { struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
     if (held) tm_machine_lock();
+    if (wl0) tm_waitlog_add('S', rd32(g_esp), 0, ms, wl0);
     RET(0, 1);
 }
 static void shim_SleepEx(void) {
