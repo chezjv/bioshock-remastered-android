@@ -378,7 +378,7 @@ recomp_func_t recomp_lookup(uint32_t va) {
 
 /* Manual overrides: host replacements for specific guest functions (native shims). */
 #define TM_MAX_OVERRIDES 256
-static struct { uint32_t va; tm_shim_fn fn; } g_overrides[TM_MAX_OVERRIDES];
+static struct { uint32_t va; tm_shim_fn fn; int lockfree; } g_overrides[TM_MAX_OVERRIDES];
 static int g_override_count;
 /* Every indirect call asks whether its target is overridden; a 4096-bit filter over the
    override addresses answers "no" without scanning the list (2-3 % of the main thread). */
@@ -391,6 +391,16 @@ void tm_add_override(uint32_t va, tm_shim_fn fn) {
         extern void ac_ic_cache_clear(void);
         ac_ic_cache_clear();
     }
+}
+/* Same, for a function that touches no runtime state and needs no machine lock (lazy JIT only). */
+void tm_add_override_lockfree(uint32_t va, tm_shim_fn fn) {
+    int i = g_override_count;
+    tm_add_override(va, fn);
+    if (g_override_count > i) g_overrides[i].lockfree = 1;
+}
+static int override_is_lockfree(uint32_t va) {
+    for (int i = 0; i < g_override_count; i++) if (g_overrides[i].va == va) return g_overrides[i].lockfree;
+    return 0;
 }
 recomp_shim_t recomp_lookup_manual(uint32_t va) {
     for (int i = 0; i < g_override_count; i++) if (g_overrides[i].va == va) return g_overrides[i].fn;
@@ -805,7 +815,7 @@ int ac_jit_resolve_host_shim(uint32_t va, uintptr_t *out_shim, uint32_t *out_exp
         if (m) {
             *out_shim = (uintptr_t)m;
             *out_export_va = 0;
-            return 1;
+            return override_is_lockfree(va) ? 3 : 1;
         }
     }
     if (va >= TM_SHIM_BASE) {

@@ -11,18 +11,27 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
-/// Guest range whose translations never come from, nor go to, the disk cache: the runtime
-/// patches guest code there after the image fingerprint is taken (`ac_jit_set_uncached_range`).
-static UNCACHED_LO: AtomicU32 = AtomicU32::new(0);
-static UNCACHED_HI: AtomicU32 = AtomicU32::new(0);
+/// Guest ranges whose translations never come from, nor go to, the disk cache: the runtime
+/// patches or overrides guest code there (`ac_jit_set_uncached_range`, up to 8 ranges, before init).
+const UNCACHED_MAX: usize = 8;
+#[allow(clippy::declare_interior_mutable_const)]
+const RANGE_ZERO: AtomicU32 = AtomicU32::new(0);
+static UNCACHED_LO: [AtomicU32; UNCACHED_MAX] = [RANGE_ZERO; UNCACHED_MAX];
+static UNCACHED_HI: [AtomicU32; UNCACHED_MAX] = [RANGE_ZERO; UNCACHED_MAX];
+static UNCACHED_N: AtomicU32 = AtomicU32::new(0);
 
 pub fn set_uncached_range(lo: u32, hi: u32) {
-    UNCACHED_LO.store(lo, Ordering::Relaxed);
-    UNCACHED_HI.store(hi, Ordering::Relaxed);
+    let i = UNCACHED_N.fetch_add(1, Ordering::Relaxed) as usize;
+    if i < UNCACHED_MAX {
+        UNCACHED_LO[i].store(lo, Ordering::Relaxed);
+        UNCACHED_HI[i].store(hi, Ordering::Relaxed);
+    }
 }
 
 fn is_uncached(va: u32) -> bool {
-    va >= UNCACHED_LO.load(Ordering::Relaxed) && va < UNCACHED_HI.load(Ordering::Relaxed)
+    (0..UNCACHED_MAX).any(|i| {
+        va >= UNCACHED_LO[i].load(Ordering::Relaxed) && va < UNCACHED_HI[i].load(Ordering::Relaxed)
+    })
 }
 
 const CACHE_MAGIC: &[u8; 8] = b"BSR00001";

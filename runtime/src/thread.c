@@ -394,6 +394,7 @@ int tm_run(const char *exe_path) {
         uint32_t eh_n = tm_eh_fill_vas(eh_vas, 256);
         int questfix = questfix_applies();
         if (questfix) ac_jit_set_uncached_range(QF_FUNC, QF_SITE + 0x40);
+        tm_native_zlib_install(g_image.image_base);
         ac_jit_init(cdir, g_image.image_base, (const uint8_t *)G2H(g_image.image_base),
                     g_image.size_of_image, eh_vas, eh_n);
         if (questfix) questfix_write();
