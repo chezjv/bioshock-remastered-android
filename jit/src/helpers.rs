@@ -448,6 +448,13 @@ pub unsafe extern "C" fn ac_jit_cpuid(c: *mut RecompCpu) {
         cpu.c_eax = 0x00000F29;
         cpu.c_ebx = 0x00040800;
         cpu.c_edx = (1 << 0) | (1 << 4) | (1 << 5) | (1 << 8) | (1 << 15) | (1 << 23) | (1 << 24) | (1 << 25) | (1 << 26);
+        // BSR_CPUID_EDX_CLEAR=<hex mask> (diagnostics): hide feature bits, to make a library
+        // that picks its code paths from CPUID take another one (bink2w32.dll has scalar,
+        // SSE and SSE3 variants of its audio transform; 2000000 hides SSE).
+        static EDX_CLEAR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        cpu.c_edx &= !*EDX_CLEAR.get_or_init(|| {
+            std::env::var("BSR_CPUID_EDX_CLEAR").ok().and_then(|s| u32::from_str_radix(s.trim(), 16).ok()).unwrap_or(0)
+        });
     } else if leaf == 0x80000000 {
         cpu.c_eax = 0x80000001;
     }
