@@ -1722,6 +1722,7 @@ struct GfxStats {
     uint64_t bytes_in = 0, bytes_out = 0;
     uint32_t lazy_whole[4] = {};                   // whole-buffer flushes: 0 unknown draw kind, 1 no index data, 2 no stride/layout, 3 other use
     uint64_t lazy_range_bytes = 0, lazy_whole_bytes = 0;
+    uint32_t not_lazy[4] = {};                     // maps of big buffers copied whole at Unmap: 0 binding/usage, 1 map type, 2 subresource, 3 table full
     struct Top { uint32_t res, total, n; uint64_t bytes; } top[32] = {};
     void note(uint32_t res, uint32_t total, uint64_t bytes) {
         int slot = -1, min_i = 0;
@@ -1856,6 +1857,8 @@ static void stats_frame(void) {
     TM_INFO("gfx stats:   lazy flush: ranges %.0f KB/frame, whole buffers %.0f KB/frame (per frame: %.1f unknown draw, %.1f no index data, %.1f no stride/layout, %.1f other); index shadows %u buffers, %.1f MB",
             g_stats.lazy_range_bytes / f / 1024.0, g_stats.lazy_whole_bytes / f / 1024.0, g_stats.lazy_whole[0] / f, g_stats.lazy_whole[1] / f,
             g_stats.lazy_whole[2] / f, g_stats.lazy_whole[3] / f, (unsigned)g_ib_shadow.size(), g_ib_shadow_bytes / 1048576.0);
+    TM_INFO("gfx stats:   lazy buffers %d; maps of big buffers copied whole at Unmap, per frame: %.1f binding/usage, %.1f map type, %.1f subresource, %.1f table full",
+            g_lazy_count, g_stats.not_lazy[0] / f, g_stats.not_lazy[1] / f, g_stats.not_lazy[2] / f, g_stats.not_lazy[3] / f);
     TM_INFO("gfx stats:   queries per frame: %.1f begin, %.1f end, GetData %.1f ready / %.1f pending (%.2f flushes); occlusion results %.1f (%.1f non-zero, max %llu, mean %.0f)",
             g_qstat.begin / f, g_qstat.end / f, g_qstat.ok / f, g_qstat.pending / f, g_qstat.flushes / f, g_qstat.occ_ok / f, g_qstat.occ_nonzero / f,
             (unsigned long long)g_qstat.occ_max, g_qstat.occ_ok ? (double)g_qstat.occ_sum / g_qstat.occ_ok : 0.0);
@@ -2089,6 +2092,9 @@ static void obj_GetPrivateData(void) { RET(HR_FAIL, 4); }
 // such buffers persistently mapped, so the host pointer stays valid after Unmap).
 // Whenever a range cannot be determined, the whole buffer is copied as before.
 // TM_MAP_LAZY=0 turns this off.
+// The table of such buffers is large: the GOG build keeps more than sixteen dynamic
+// buffers of 64 KB and up, and the ones that found no slot (its 2 MB vertex and
+// index buffers among them) were copied whole at every Unmap, 520 MB per frame.
 namespace {
 struct MapRec {
     uint32_t gbuf = 0, cap = 0, total = 0; void* host = nullptr;
@@ -2100,7 +2106,11 @@ std::unordered_map<uint64_t, MapRec> g_maps;
 std::mutex g_map_mu;
 inline uint64_t map_key(uint32_t res, uint32_t sub) { return ((uint64_t)res << 32) | sub; }
 struct LazyBuf { uint32_t res; MapRec* rec; };
-LazyBuf g_lazy[16];
+const int LAZY_MAX = 1024;                            // a fixed array: draws read it without the lock
+LazyBuf g_lazy[LAZY_MAX];
+inline void lazy_remove(uint32_t res) {
+    for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) { g_lazy[i] = g_lazy[--g_lazy_count]; break; }
+}
 int g_lazy_enabled = -1;
 const uint32_t LAZY_MIN_BYTES = 64 * 1024;
 
@@ -2211,11 +2221,13 @@ extern "C" uint32_t tm_map_begin(uint32_t res, uint32_t sub, void* host, uint32_
     m.valid = true;
     if (g_lazy_enabled < 0) { const char* e = getenv("TM_MAP_LAZY"); g_lazy_enabled = !(e && *e == '0'); }
     bool want_lazy = g_lazy_enabled && (is_buffer & 2) && append && sub == 0 && total >= LAZY_MIN_BYTES;
-    if (want_lazy && !m.lazy && g_lazy_count < 16) { g_lazy[g_lazy_count].res = res; g_lazy[g_lazy_count].rec = &m; g_lazy_count++; m.lazy = true; }
+    if (want_lazy && !m.lazy && g_lazy_count < LAZY_MAX) { g_lazy[g_lazy_count].res = res; g_lazy[g_lazy_count].rec = &m; g_lazy_count++; m.lazy = true; }
     if (!want_lazy && m.lazy) {                       // falls back to copy-at-Unmap
-        for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) { g_lazy[i] = g_lazy[--g_lazy_count]; break; }
+        lazy_remove(res);
         m.lazy = false; m.dirty = false;
     }
+    if (!m.lazy && g_lazy_enabled && (is_buffer & 1) && total >= LAZY_MIN_BYTES && type != D3D11_MAP_READ)
+        g_stats.not_lazy[!(is_buffer & 2) ? 0 : !append ? 1 : sub ? 2 : 3]++;
     return m.gbuf;
 }
 // Does the bridge hold the current contents of this (staging texture) subresource?
@@ -2256,7 +2268,7 @@ extern "C" void tm_map_invalidate(uint32_t res) {
 // Last reference to the resource is gone: drop its staging buffers.
 extern "C" void tm_map_forget(uint32_t res) {
     std::lock_guard<std::mutex> l(g_map_mu);
-    for (int i = 0; i < g_lazy_count; i++) if (g_lazy[i].res == res) { g_lazy[i] = g_lazy[--g_lazy_count]; break; }
+    lazy_remove(res);
     g_layout_info.erase(res);
     g_query_info.erase(res);
     ib_shadow_drop(res);
