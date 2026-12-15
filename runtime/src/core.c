@@ -1129,6 +1129,7 @@ int tm_u2w(const char *s, uint32_t wva, int cap_chars) {
 int tm_event_pulse(uint32_t h) {
     tm_object *o = tm_handle_get(h, TMO_EVENT);
     if (!o) { tm_set_last_error(6); return 0; }
+    int woke = 0;
     tm_sync_lock();
     for (tm_waiter *w = g_sync_waiters; w; w = w->next) {
         if (w->pulsed) continue;
@@ -1136,10 +1137,12 @@ int tm_event_pulse(uint32_t h) {
         for (int i = 0; !hit && i < w->nkeys; i++) hit = w->keys[i] == o;
         if (!hit) continue;
         w->pulsed = o;
+        woke++;
         pthread_cond_signal(&w->cv);
         if (!o->manual_reset) break;
     }
     o->signaled = 0;
     tm_sync_unlock();
+    tm_eventlog("pulse", h, woke);   /* info: waiters woken */
     return 1;
 }

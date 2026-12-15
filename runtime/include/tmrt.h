@@ -258,6 +258,8 @@ const void *tm_sync_take_pulse(void);               /* after a wait: the event w
 /* wait on cv with ms timeout (0xFFFFFFFF = infinite); returns 0 on timeout */
 int  tm_sync_wait(uint32_t ms_deadline_rel, uint64_t start_ns);
 uint64_t tm_now_ns(void);
+void tm_guest_bt(char *out, size_t cap);                  /* k32_core.c, diagnostics */
+void tm_eventlog(const char *what, uint32_t h, int info);   /* k32_core.c, TM_WAIT_LOG */
 uint32_t tm_guest_tick_ms(void);                  /* the guest's GetTickCount clock (message and input timestamps) */
 
 /* input.c: platform input state (fed by the platform layer). */

@@ -535,12 +535,14 @@ static void shim_SetEvent(void) {
     tm_object *o = tm_handle_get(ARG(0), TMO_EVENT);
     if (!o) { tm_set_last_error(ERROR_INVALID_HANDLE); RET(0, 1); }
     tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock();
+    tm_eventlog("set", ARG(0), 0);
     RET(1, 1);
 }
 static void shim_ResetEvent(void) {
     tm_object *o = tm_handle_get(ARG(0), TMO_EVENT);
     if (!o) { tm_set_last_error(ERROR_INVALID_HANDLE); RET(0, 1); }
     tm_sync_lock(); o->signaled = 0; tm_sync_unlock();
+    tm_eventlog("reset", ARG(0), 0);
     RET(1, 1);
 }
 static void shim_ReleaseSemaphore(void) {
@@ -608,8 +610,50 @@ static int tm_waitlog_on(void) {
     }
     return g_waitlog;
 }
+/* Guest return addresses up the frame pointer chain, for the diagnostics below. */
+void tm_guest_bt(char *out, size_t cap) {
+    uint32_t bp = g_ebp, sp = g_esp;
+    size_t k = 0;
+    out[0] = 0;
+    for (int i = 0; i < 10 && k + 10 < cap; i++) {
+        if (bp < sp || bp - sp > 0x40000u || (bp & 3)) break;
+        uint32_t ra = rd32(bp + 4), nb = rd32(bp);
+        k += (size_t)snprintf(out + k, cap - k, " %08X", ra);
+        if (nb <= bp) break;
+        bp = nb;
+    }
+}
+/* Handles on which a watched thread waited for long: from then on, every SetEvent, PulseEvent,
+ * ResetEvent and overlapped completion on them is logged with its caller. */
+static uint32_t g_evlog_h[4];
+static int g_evlog_lines;
+void tm_eventlog(const char *what, uint32_t h, int info) {
+    if (g_waitlog <= 0 || !h) return;
+    if (h != g_evlog_h[0] && h != g_evlog_h[1] && h != g_evlog_h[2] && h != g_evlog_h[3]) return;
+    if (__atomic_add_fetch(&g_evlog_lines, 1, __ATOMIC_RELAXED) > 600) return;
+    char bt[128], name[20] = "";
+    tm_guest_bt(bt, sizeof bt);
+    prctl(PR_GET_NAME, name, 0, 0, 0);
+    TM_INFO("event: %s h=%X info=%d by %s ret=%08X bt=%s", what, h, info, name, rd32(g_esp), bt);
+}
 static void tm_waitlog_add(int kind, uint32_t ret, uint32_t obj, uint32_t arg, uint64_t t0) {
     uint64_t now = tm_now_ns(), d = now - t0;
+    if (d >= 300000000ull) {
+        char name[20] = "";
+        prctl(PR_GET_NAME, name, 0, 0, 0);
+        if (!strcmp(g_waitlog_filter, "all") || strstr(name, g_waitlog_filter)) {
+            char bt[128];
+            tm_guest_bt(bt, sizeof bt);
+            TM_INFO("wait: long %s %c ret=%08X obj=%08X arg=%u took %u ms bt=%s", name, kind, ret, obj, arg,
+                    (unsigned)(d / 1000000), bt);
+            if (kind == 'W' || kind == 'T') {
+                for (int i = 0; i < 4; i++) {
+                    if (g_evlog_h[i] == obj) break;
+                    if (!g_evlog_h[i]) { g_evlog_h[i] = obj; break; }
+                }
+            }
+        }
+    }
     tm_waitstat *s = &t_ws[WAITSTATS - 1];
     for (int i = 0; i < WAITSTATS; i++) {
         if (!t_ws[i].n || (t_ws[i].kind == kind && t_ws[i].ret == ret)) { s = &t_ws[i]; break; }
@@ -746,6 +790,7 @@ static void cs_enter(uint32_t cs) {
     }
     uint32_t *waiters_p = (uint32_t *)G2H(cs + 16);
     uint64_t wl0 = tm_waitlog_on() ? tm_now_ns() : 0;
+    uint32_t wl_owner = wl0 ? __atomic_load_n(owner_p, __ATOMIC_RELAXED) : 0;   /* who held it */
     for (;;) {
         zero = 0;
         if (__atomic_compare_exchange_n(owner_p, &zero, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
@@ -769,7 +814,7 @@ static void cs_enter(uint32_t cs) {
         tm_sync_unlock();
         if (held) tm_machine_lock();
     }
-    if (wl0) tm_waitlog_add('C', rd32(g_esp), cs, 0, wl0);
+    if (wl0) tm_waitlog_add('C', rd32(g_esp), cs, wl_owner, wl0);
     wr32(cs + 8, 1);
     wr32(cs + 4, 0);
 }

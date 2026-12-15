@@ -516,7 +516,7 @@ static void ov_complete(uint32_t ov, uint32_t status, uint32_t bytes) {
     wr32(ov, status); wr32(ov + 4, bytes);
     uint32_t ev = rd32(ov + 16) & ~1u;
     tm_object *o = ev ? tm_handle_get(ev, TMO_EVENT) : NULL;
-    if (o) { tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock(); }
+    if (o) { tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock(); tm_eventlog("overlapped", ev, (int)bytes); }
 }
 static void shim_ReadFile(void) {
     uint32_t h = ARG(0), buf = ARG(1), n = ARG(2), got = ARG(3), ov = ARG(4);
