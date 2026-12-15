@@ -872,8 +872,30 @@ static void shim_SuspendThread(void) {
 }
 static void shim_GetExitCodeThread(void) { int ok; uint32_t c = tm_thread_exit_code(ARG(0), &ok); if (ok && ARG(1)) wr32(ARG(1), c); RET(ok, 2); }
 static void shim_GetThreadId(void) { RET(tm_thread_handle_tid(ARG(0)), 1); }
+/* BSR_STREAM_POLL_MS=<1..99>: the game's texture streaming is two threads that poll each other.
+ * "File Streaming" sleeps 100 ms whenever its queue is empty, and "ContentStreamingManager"
+ * hands it at most five textures, waits for them, then sleeps 100 ms too. A request therefore
+ * waits up to 100 ms before it is even looked at, and textures stay blurred for most of a minute
+ * after a load. With the setting, the idle sleep of the first thread becomes <n> ms and the
+ * pause of the second one 5*<n> ms (at most 100). Only those two call sites of the GOG
+ * executable are touched, and only when the bytes before the return address are the expected
+ * call through the import table. */
+static int g_stream_poll = -1;
+static uint32_t stream_poll_ms(uint32_t ms, uint32_t ret) {
+    if (__builtin_expect(g_stream_poll < 0, 0)) {
+        const char *e = getenv("BSR_STREAM_POLL_MS");
+        int v = e && *e ? atoi(e) : 0;
+        g_stream_poll = v > 0 && v < 100 ? v : 0;
+        if (g_stream_poll) TM_INFO("texture streaming: polling every %d ms (BSR_STREAM_POLL_MS)", g_stream_poll);
+    }
+    if (!g_stream_poll || ms != 100) return ms;
+    if (ret != 0x10DAD3E6u && ret != 0x10C75464u) return ms;
+    if (rd32(ret - 6) != 0x618C15FFu || (rd32(ret - 4) >> 16) != 0x114Cu) return ms;   /* call [Sleep] */
+    uint32_t n = ret == 0x10DAD3E6u ? (uint32_t)g_stream_poll : (uint32_t)g_stream_poll * 5u;
+    return n > 100 ? 100 : n;
+}
 static void shim_Sleep(void) {
-    uint32_t ms = ARG(0);
+    uint32_t ms = stream_poll_ms(ARG(0), rd32(g_esp));
     int held = tm_machine_held();
     if (ms == 0) { if (held) tm_machine_yield(); else sched_yield(); RET(0, 1); }
     uint64_t wl0 = tm_waitlog_on() ? tm_now_ns() : 0;
