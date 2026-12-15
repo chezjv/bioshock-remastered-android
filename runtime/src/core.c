@@ -677,6 +677,7 @@ typedef struct tm_waiter {
     const void *const *keys;      /* sync waits: what the thread waits for; none = any wake */
     int nkeys;
     int granted;                  /* machine lock: ownership was handed to this waiter */
+    const void *pulsed;           /* sync waits: the event whose PulseEvent released this waiter */
 } tm_waiter;
 static __thread tm_waiter t_waiter;
 static __thread char t_waiter_init;
@@ -979,13 +980,16 @@ int tm_sync_wait_keys(const void *const *keys, int nkeys, uint32_t ms, uint64_t 
         ts.tv_sec = deadline / 1000000000ull; ts.tv_nsec = deadline % 1000000000ull;   /* tm_now_ns is CLOCK_MONOTONIC too */
     }
     tm_waiter *w = waiter_self();
-    w->keys = keys; w->nkeys = nkeys;
+    w->keys = keys; w->nkeys = nkeys; w->pulsed = NULL;
     w->next = g_sync_waiters; g_sync_waiters = w;
     int r = timed ? pthread_cond_timedwait(&w->cv, &g_sync_mu, &ts) : pthread_cond_wait(&w->cv, &g_sync_mu);
     for (tm_waiter **pp = &g_sync_waiters; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
     return timed && r == ETIMEDOUT ? (tm_now_ns() < deadline) : 1;
 }
 int tm_sync_wait(uint32_t ms, uint64_t start_ns) { return tm_sync_wait_keys(NULL, 0, ms, start_ns); }
+/* Caller holds the sync mutex, after tm_sync_wait_keys: the event that released this
+ * thread with PulseEvent during that wait, or NULL. */
+const void *tm_sync_take_pulse(void) { tm_waiter *w = waiter_self(); const void *p = w->pulsed; w->pulsed = NULL; return p; }
 
 /* ------------------------------------------------ handle table */
 #define TM_MAX_HANDLES 65536
@@ -1116,15 +1120,26 @@ int tm_u2w(const char *s, uint32_t wva, int cap_chars) {
     return n;
 }
 
-/* PulseEvent: release the current waiters, then leave the event non-signaled. Waiters
- * re-check after waking, so an auto-reset event lets one through and a manual-reset
- * event lets through whoever runs before the reset - the documented (unreliable)
- * semantics of PulseEvent. */
+/* PulseEvent: release the threads waiting on the event right now (all of them for a
+ * manual-reset event, one for an auto-reset event) and leave it non-signaled. The
+ * release is handed to each waiter directly. It used to be "signal, yield, reset",
+ * which a waiter on another core lost nearly every time (it woke after the reset and
+ * went back to sleep): the game's file streaming, woken through FEvent::Pulse, then
+ * only advanced when something else happened to wake it. */
 int tm_event_pulse(uint32_t h) {
     tm_object *o = tm_handle_get(h, TMO_EVENT);
     if (!o) { tm_set_last_error(6); return 0; }
-    tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock();
-    sched_yield();
-    tm_sync_lock(); o->signaled = 0; tm_sync_unlock();
+    tm_sync_lock();
+    for (tm_waiter *w = g_sync_waiters; w; w = w->next) {
+        if (w->pulsed) continue;
+        int hit = 0;
+        for (int i = 0; !hit && i < w->nkeys; i++) hit = w->keys[i] == o;
+        if (!hit) continue;
+        w->pulsed = o;
+        pthread_cond_signal(&w->cv);
+        if (!o->manual_reset) break;
+    }
+    o->signaled = 0;
+    tm_sync_unlock();
     return 1;
 }

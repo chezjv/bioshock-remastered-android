@@ -623,7 +623,13 @@ uint32_t tm_wait_multiple(uint32_t n, const uint32_t *hs, int all, uint32_t ms) 
             tm_sync_lock();
             continue;
         }
-        if (!tm_sync_wait_keys((const void *const *)objs, (int)n, ms, start)) { /* timed out: one last check */
+        int woke = tm_sync_wait_keys((const void *const *)objs, (int)n, ms, start);
+        const void *pulse = tm_sync_take_pulse();
+        if (pulse && !all) {              /* released by PulseEvent: the wait is satisfied, the event stays non-signaled */
+            for (uint32_t i = 0; i < n; i++) if (objs[i] == pulse) { result = i; break; }
+            if (result != WAIT_TIMEOUT) break;
+        }
+        if (!woke) { /* timed out: one last check */
             if (!all) { for (uint32_t i = 0; i < n; i++) if (objs[i] && try_acquire(objs[i])) { result = i; break; } }
             break;
         }
