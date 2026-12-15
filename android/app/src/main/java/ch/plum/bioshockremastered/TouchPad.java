@@ -234,6 +234,9 @@ public class TouchPad extends View {
         report();
     };
 
+    /* setAlpha() then blends each shape directly instead of going through an off-screen layer. */
+    @Override public boolean hasOverlappingRendering() { return false; }
+
     @Override protected void onDraw(Canvas c) {
         float h = getHeight();
         for (Btn b : btns) {
