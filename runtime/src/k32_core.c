@@ -269,8 +269,12 @@ static void shim_RaiseException(void) {
          * purely for a debugger. Without one the handler swallows it, which is
          * exactly a return from here. */
         uint32_t info = ARG(3);
-        if (rd32(info) == 0x1000) TM_INFO("thread %u named '%s'", rd32(info + 8) == 0xFFFFFFFFu ? tm_thread_id() : rd32(info + 8),
-                                          rd32(info + 4) ? (const char *)G2H(rd32(info + 4)) : "");
+        if (rd32(info) == 0x1000) {
+            uint32_t tid = rd32(info + 8) == 0xFFFFFFFFu ? tm_thread_id() : rd32(info + 8);
+            const char *nm = rd32(info + 4) ? (const char *)G2H(rd32(info + 4)) : "";
+            TM_INFO("thread %u named '%s'", tid, nm);
+            tm_thread_set_host_name(tid, nm);
+        }
         RET(0, 4);
     }
     if (ARG(0) == 0xE06D7363u && ARG(2) >= 3 && ARG(3)) {

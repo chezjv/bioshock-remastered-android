@@ -123,6 +123,23 @@ void tm_thread_attach_worker(uint32_t stack_size) {
     tm_machine_unlock();
 }
 
+/* The game names its threads for a debugger (SetThreadName). Giving the host thread the same
+ * name makes per-thread tools (top -H, simpleperf, /proc/<pid>/task/<tid>/comm) readable. */
+void tm_thread_set_host_name(uint32_t tid, const char *name) {
+    if (!name || !*name) return;
+    char n[16]; size_t k = 0;
+    for (; name[k] && k < 15; k++) n[k] = name[k] == ' ' ? '_' : name[k];
+    n[k] = 0;
+    pthread_t h = 0;
+    if (tid == tm_thread_id()) h = pthread_self();
+    else {
+        pthread_mutex_lock(&g_tid_mu);
+        for (int i = 0; i < MAX_THREADS; i++) if (g_threads[i] && g_threads[i]->tid == tid && g_threads[i]->exit_code == 259) { h = g_threads[i]->host; break; }
+        pthread_mutex_unlock(&g_tid_mu);
+    }
+    if (h) pthread_setname_np(h, n);
+}
+
 uint32_t tm_thread_lookup_tid(uint32_t tid, tm_thread **out) {
     pthread_mutex_lock(&g_tid_mu);
     for (int i = 0; i < MAX_THREADS; i++) if (g_threads[i] && g_threads[i]->tid == tid) { *out = g_threads[i]; pthread_mutex_unlock(&g_tid_mu); return 1; }

@@ -185,6 +185,7 @@ typedef struct tm_thread tm_thread;
 tm_thread *tm_thread_self(void);
 uint32_t   tm_thread_teb(void);
 uint32_t   tm_thread_id(void);
+void       tm_thread_set_host_name(uint32_t tid, const char *name);
 uint32_t   tm_get_last_error(void);
 void       tm_set_last_error(uint32_t e);
 /* Create the TEB, stack and static TLS for the calling host thread. */
