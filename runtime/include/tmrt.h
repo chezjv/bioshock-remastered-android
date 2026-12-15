@@ -268,6 +268,7 @@ uint32_t tm_guest_tick_ms(void);                  /* the guest's GetTickCount cl
 void tm_input_init(void);
 void tm_input_pad(int connected, uint32_t buttons, int lt, int rt, int lx, int ly, int rx, int ry);
 void tm_input_key(int vk, int down);
+void tm_apply_pokes(uint32_t base, uint32_t size);   /* BSR_POKE (diagnostics) */
 int  tm_input_pad_get(uint8_t *xinput_state16);
 void tm_input_pad_slot(int pad, int connected, uint32_t buttons, int lt, int rt, int lx, int ly, int rx, int ry);
 int  tm_input_pad_get_slot(int pad, uint8_t *xinput_state16);

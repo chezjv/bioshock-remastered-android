@@ -379,6 +379,29 @@ recomp_func_t recomp_lookup_import(uint32_t va) {
 static uint32_t le32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 
+/* BSR_POKE=<va hex>:<hex bytes>[,<va>:<bytes>...] (diagnostics): write bytes into the guest data of
+ * an image once it is mapped and relocated, e.g. to swap entries of a table of function pointers.
+ * Not for code: translations of guest code are cached. */
+void tm_apply_pokes(uint32_t base, uint32_t size) {
+    const char *e = getenv("BSR_POKE");
+    while (e && *e) {
+        char *end;
+        unsigned long va = strtoul(e, &end, 16);
+        if (end == e || *end != ':') break;
+        const char *p = end + 1;
+        uint32_t n = 0;
+        int in = va >= base && va < (unsigned long)base + size;
+        while (isxdigit((unsigned char)p[0]) && isxdigit((unsigned char)p[1])) {
+            char b[3] = { p[0], p[1], 0 };
+            if (in && va + n < (unsigned long)base + size) wr8((uint32_t)(va + n), (uint8_t)strtoul(b, NULL, 16));
+            n++; p += 2;
+        }
+        if (in) TM_INFO("BSR_POKE: %u byte(s) written at %08lX", n, va);
+        if (*p != ',') break;
+        e = p + 1;
+    }
+}
+
 int tm_load_image(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { TM_ERR("cannot open %s", path); return -1; }
@@ -591,6 +614,7 @@ static uint32_t load_module(const tm_lifted_module *m) {
 #ifdef AC_LAZY_JIT
     ac_jit_add_image(base, (const uint8_t *)G2H(base), size);
 #endif
+    tm_apply_pokes(base, size);
     /* exports of the DLL = the lifted functions behind the main image's imports */
     int nexp = 0, nmiss = 0;
     if (exp_rva) {
