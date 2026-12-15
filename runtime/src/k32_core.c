@@ -534,7 +534,7 @@ static void shim_CreateSemaphoreExW(void) { char n[256]; RET(create_named(ARG(3)
 static void shim_SetEvent(void) {
     tm_object *o = tm_handle_get(ARG(0), TMO_EVENT);
     if (!o) { tm_set_last_error(ERROR_INVALID_HANDLE); RET(0, 1); }
-    tm_sync_lock(); o->signaled = 1; tm_sync_wake(o); tm_sync_unlock();
+    tm_event_set(o);
     tm_eventlog("set", ARG(0), 0);
     RET(1, 1);
 }
@@ -719,9 +719,10 @@ static uint32_t tm_wait_multiple_impl(uint32_t n, const uint32_t *hs, int all, u
             tm_sync_lock();
             continue;
         }
+        tm_sync_set_wait_all(all);
         int woke = tm_sync_wait_keys((const void *const *)objs, (int)n, ms, start);
         const void *pulse = tm_sync_take_pulse();
-        if (pulse && !all) {              /* released by PulseEvent: the wait is satisfied, the event stays non-signaled */
+        if (pulse && !all) {              /* released by PulseEvent or SetEvent: the wait is satisfied whatever the event's state now */
             for (uint32_t i = 0; i < n; i++) if (objs[i] == pulse) { result = i; break; }
             if (result != WAIT_TIMEOUT) break;
         }

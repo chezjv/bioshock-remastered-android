@@ -677,7 +677,8 @@ typedef struct tm_waiter {
     const void *const *keys;      /* sync waits: what the thread waits for; none = any wake */
     int nkeys;
     int granted;                  /* machine lock: ownership was handed to this waiter */
-    const void *pulsed;           /* sync waits: the event whose PulseEvent released this waiter */
+    const void *pulsed;           /* sync waits: the event whose PulseEvent or SetEvent released this waiter */
+    int wait_all;                 /* sync waits: WaitForMultipleObjects(all), never released by one event alone */
 } tm_waiter;
 static __thread tm_waiter t_waiter;
 static __thread char t_waiter_init;
@@ -990,6 +991,36 @@ int tm_sync_wait(uint32_t ms, uint64_t start_ns) { return tm_sync_wait_keys(NULL
 /* Caller holds the sync mutex, after tm_sync_wait_keys: the event that released this
  * thread with PulseEvent during that wait, or NULL. */
 const void *tm_sync_take_pulse(void) { tm_waiter *w = waiter_self(); const void *p = w->pulsed; w->pulsed = NULL; return p; }
+/* Caller holds the sync mutex, before tm_sync_wait_keys on kernel objects. */
+void tm_sync_set_wait_all(int all) { waiter_self()->wait_all = all; }
+
+/* SetEvent as Windows does it: the threads waiting at this instant are released by the call
+ * itself, whatever happens to the event afterwards. The game signals "texture update done" to
+ * its file streaming thread with Trigger() immediately followed by Reset(); as long as a
+ * release was only a flag that the waiter read once it ran, the reset nearly always came first
+ * and the waiter slept on, for up to 20 s with the streaming lock held: textures stayed
+ * blurred for most of a minute after a load. Manual reset: every waiter present is released
+ * and the event stays signaled. Auto reset: one waiter present takes the signal, and only
+ * when there is none does the event become signaled. TM_SYNC_LEGACY=1 keeps the old way. */
+void tm_event_set(tm_object *o) {
+    tm_sync_lock();
+    if (tm_sync_legacy < 0) { const char *e = getenv("TM_SYNC_LEGACY"); tm_sync_legacy = e && *e == '1'; }
+    if (tm_sync_legacy) { o->signaled = 1; tm_sync_wake(o); tm_sync_unlock(); return; }
+    tm_waiter *taker = NULL;
+    for (tm_waiter *w = g_sync_waiters; w; w = w->next) {
+        if (w->pulsed || w->wait_all) continue;
+        int hit = 0;
+        for (int i = 0; !hit && i < w->nkeys; i++) hit = w->keys[i] == o;
+        if (!hit) continue;
+        w->pulsed = o;
+        taker = w;
+        if (!o->manual_reset) break;
+    }
+    if (o->manual_reset) { o->signaled = 1; tm_sync_wake(o); }
+    else if (taker) pthread_cond_signal(&taker->cv);
+    else { o->signaled = 1; tm_sync_wake(o); }
+    tm_sync_unlock();
+}
 
 /* ------------------------------------------------ handle table */
 #define TM_MAX_HANDLES 65536
