@@ -242,6 +242,13 @@ pub unsafe extern "C" fn ac_jit_set_aot_bundle(ptr: *const u8, len: usize) {
 
 /// Initialize the Lazy JIT engine with the main PE32 image (`farcry3.exe`)
 /// and optional persistent on-device cache directory.
+/// Keep the translations of guest entries in `[lo, hi)` out of the disk cache, both ways.
+/// Call before `ac_jit_init`; the runtime patches guest code in that range afterwards.
+#[no_mangle]
+pub extern "C" fn ac_jit_set_uncached_range(lo: u32, hi: u32) {
+    cache::set_uncached_range(lo, hi);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ac_jit_init(
     cache_dir: *const c_char,

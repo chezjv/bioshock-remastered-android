@@ -318,6 +318,54 @@ void ac_game_register(void);
 #ifdef AC_LAZY_JIT
 #include "ac_jit.h"
 #endif
+/* Guest code fix: UQuestManager goal list with an empty (None) name.
+ *
+ * When a goal completes, the game walks its list of goal names from the end (109B6118..109B6152),
+ * looks each one up (109B56A0) and reads the result without a test. The lookup returns NULL for the
+ * name None, so one empty entry in the list means a read of [0+0x104] and a crash (seen with a
+ * 118th, empty entry after the 117 goals of the game: "GettoHigherGround" completes in the first
+ * elevator and the game dies). The loop is redirected through a small routine, written in the
+ * unused tail of .text, that skips a NULL result like an entry that does not qualify.
+ *
+ *   109B613D  mov edx,eax / test byte [edx+104h],2   ->   jmp fix / nop x4
+ *   fix:      mov edx,eax / test eax,eax / jz skip / test byte [edx+104h],2 / jnz skip
+ *             jmp 109B6148 / skip: jmp 109B6151
+ *
+ * The bytes are checked first, so another build of the game is left alone. The patch is written
+ * after ac_jit_init (which fingerprints the image for the cache name); the function's translations
+ * are kept out of the disk cache instead. BSR_NO_QUESTFIX=1 turns it off. */
+#ifdef AC_LAZY_JIT
+#define QF_SITE  0x109B613Du
+#define QF_FIX   0x114C5780u
+#define QF_FUNC  0x109B6060u
+static int questfix_applies(void) {
+    static const uint8_t site[9] = { 0x8B, 0xD0, 0xF6, 0x82, 0x04, 0x01, 0x00, 0x00, 0x02 };
+    const char *off = getenv("BSR_NO_QUESTFIX");
+    if (off && *off == '1') return 0;
+    if (g_image.image_base != 0x10900000u || g_image.size_of_image < QF_FIX + 32 - 0x10900000u) return 0;
+    if (memcmp(G2H(QF_SITE), site, sizeof site) != 0) return 0;
+    for (uint32_t i = 0; i < 32; i++) if (rd8(QF_FIX + i)) return 0;
+    return 1;
+}
+static void questfix_write(void) {
+    uint8_t fix[25] = { 0x8B, 0xD0,                                 /* mov  edx, eax            */
+                        0x85, 0xC0,                                 /* test eax, eax            */
+                        0x74, 0x0E,                                 /* jz   skip                */
+                        0xF6, 0x82, 0x04, 0x01, 0x00, 0x00, 0x02,   /* test byte [edx+104h], 2  */
+                        0x75, 0x05,                                 /* jnz  skip                */
+                        0xE9, 0, 0, 0, 0,                           /* jmp  109B6148            */
+                        0xE9, 0, 0, 0, 0 };                         /* skip: jmp 109B6151       */
+    uint8_t site[9] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90 }; /* jmp  fix                 */
+    uint32_t rel;
+    rel = 0x109B6148u - (QF_FIX + 20); memcpy(fix + 16, &rel, 4);
+    rel = 0x109B6151u - (QF_FIX + 25); memcpy(fix + 21, &rel, 4);
+    rel = QF_FIX - (QF_SITE + 5);      memcpy(site + 1, &rel, 4);
+    memcpy(G2H(QF_FIX), fix, sizeof fix);
+    memcpy(G2H(QF_SITE), site, sizeof site);
+    TM_WARN("guest fix: quest goal loop at %08X skips an empty goal name", QF_SITE);
+}
+#endif
+
 int tm_run(const char *exe_path) {
 #ifdef __linux__
     g_main_os_tid = (int32_t)syscall(SYS_gettid);
@@ -344,8 +392,11 @@ int tm_run(const char *exe_path) {
         }
         uint32_t eh_vas[256];
         uint32_t eh_n = tm_eh_fill_vas(eh_vas, 256);
+        int questfix = questfix_applies();
+        if (questfix) ac_jit_set_uncached_range(QF_FUNC, QF_SITE + 0x40);
         ac_jit_init(cdir, g_image.image_base, (const uint8_t *)G2H(g_image.image_base),
                     g_image.size_of_image, eh_vas, eh_n);
+        if (questfix) questfix_write();
         uint64_t comp = 0, cached = 0;
         ac_jit_stats(&comp, &cached);
         tm_status("Image mapped (%s, %llu precompiled/cached functions)",

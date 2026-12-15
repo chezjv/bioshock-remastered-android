@@ -8,7 +8,22 @@ use crate::lower::{patch_relocs, CompiledCode};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
+
+/// Guest range whose translations never come from, nor go to, the disk cache: the runtime
+/// patches guest code there after the image fingerprint is taken (`ac_jit_set_uncached_range`).
+static UNCACHED_LO: AtomicU32 = AtomicU32::new(0);
+static UNCACHED_HI: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_uncached_range(lo: u32, hi: u32) {
+    UNCACHED_LO.store(lo, Ordering::Relaxed);
+    UNCACHED_HI.store(hi, Ordering::Relaxed);
+}
+
+fn is_uncached(va: u32) -> bool {
+    va >= UNCACHED_LO.load(Ordering::Relaxed) && va < UNCACHED_HI.load(Ordering::Relaxed)
+}
 
 const CACHE_MAGIC: &[u8; 8] = b"BSR00001";
 const CACHE_VERSION: u32 = 2;
@@ -93,7 +108,7 @@ pub fn load_from_reader<R: Read>(
         } else {
             main_table
         };
-        if dst_table.get(va).is_some() {
+        if is_uncached(va) || dst_table.get(va).is_some() {
             continue;
         }
         let mut relocs = Vec::with_capacity(reloc_count);
@@ -224,6 +239,9 @@ impl DiskCache {
     }
 
     pub fn append(&self, va: u32, flags: u32, unpatched: &CompiledCode) {
+        if is_uncached(va) {
+            return;
+        }
         let Ok(mut guard) = self.writer.lock() else {
             return;
         };
