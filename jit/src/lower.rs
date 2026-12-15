@@ -1494,8 +1494,18 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 Ok(false)
             }
             Mnemonic::Pushfd | Mnemonic::Pushf => {
+                // The ID flag (bit 21) is not a tracked flag: POPFD leaves it in c_flag_k and the
+                // flush below rebuilds that word from the arithmetic flags alone. Carry it over,
+                // otherwise the classic CPUID-presence test (toggle bit 21 with POPFD, read it
+                // back with PUSHFD) concludes that the CPU has no CPUID. bink2w32.dll does that
+                // test, then finds no MMX/SSE2 colour converter and BinkCopyToBuffer writes
+                // nothing: every Bink video stays black.
+                let old = self.b.ins().load(types::I32, mf_trusted(), self.cpu, OFF_EFLAGS);
+                let id = self.b.ins().band_imm(old, 0x0020_0000);
                 self.flush_eflags_to_cpu();
                 let fl = self.b.ins().load(types::I32, mf_trusted(), self.cpu, OFF_EFLAGS);
+                let fl = self.b.ins().bor(fl, id);
+                self.b.ins().store(mf_trusted(), fl, self.cpu, OFF_EFLAGS);
                 let fl = self.b.ins().bor_imm(fl, 0x202); // reserved bit 1 + IF
                 if m == Mnemonic::Pushf {
                     self.push16(fl);
