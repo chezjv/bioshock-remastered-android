@@ -98,12 +98,56 @@ void tm_path_set_roots(const char *game, const char *user, const char *temp) {
 
 static int prefix_ci(const char *s, const char *p) { return !strncasecmp(s, p, strlen(p)) && (s[strlen(p)] == 0 || s[strlen(p)] == '/'); }
 
+/* Paths below the user folders that do not exist, remembered with the deepest folder that does: as long
+ * as that folder keeps its modification time nothing was created in it, so the path is still missing.
+ * Loading a level asks for thousands of such paths; each took a dozen file system calls.
+ * BSR_NO_MISS_CACHE=1 turns it off. */
+#define MISS_SLOTS 4096u
+typedef struct { char *path, *out, *dir; struct timespec mt; } miss_rec;
+static miss_rec g_miss[MISS_SLOTS];
+static pthread_mutex_t g_miss_mu = PTHREAD_MUTEX_INITIALIZER;
+static int miss_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("BSR_NO_MISS_CACHE"); v = !(e && *e == '1'); }
+    return v;
+}
+static unsigned miss_slot(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u;
+    return (h ^ (h >> 15)) % MISS_SLOTS;
+}
+static int miss_known(char *path) {
+    struct stat st; int hit = 0;
+    if (!miss_on()) return 0;
+    pthread_mutex_lock(&g_miss_mu);
+    miss_rec *r = &g_miss[miss_slot(path)];
+    if (r->path && !strcmp(r->path, path) && stat(r->dir, &st) == 0
+        && st.st_mtim.tv_sec == r->mt.tv_sec && st.st_mtim.tv_nsec == r->mt.tv_nsec) {
+        snprintf(path, 2048, "%s", r->out);
+        hit = 1;
+    }
+    pthread_mutex_unlock(&g_miss_mu);
+    return hit;
+}
+static void miss_note(const char *path, const char *out, const char *dir, const struct stat *ds) {
+    struct timespec now;
+    if (!miss_on()) return;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (now.tv_sec - ds->st_mtim.tv_sec < 2) return;      /* changed just now: its time may not tell the next change */
+    pthread_mutex_lock(&g_miss_mu);
+    miss_rec *r = &g_miss[miss_slot(path)];
+    free(r->path); free(r->out); free(r->dir);
+    r->path = strdup(path); r->out = strdup(out); r->dir = strdup(dir); r->mt = ds->st_mtim;
+    if (!r->path || !r->out || !r->dir) { free(r->path); free(r->out); free(r->dir); memset(r, 0, sizeof *r); }
+    pthread_mutex_unlock(&g_miss_mu);
+}
+
 /* Resolve each component case-insensitively below `root` (already exists).
- * Returns 0 if confirmed nonexistent inside the read-only game tree (g_game_dir),
- * 1 otherwise. */
+ * Returns 0 if confirmed nonexistent, 1 otherwise. */
 static int resolve_ci(char *path, size_t root_len) {
     int is_game = (g_game_dir[0] && root_len == strlen(g_game_dir) && !strncmp(path, g_game_dir, root_len));
     struct stat st;
+    if (!is_game && miss_known(path)) return 0;
     if (!is_game && stat(path, &st) == 0) return 1;
     char out[2048];
     size_t olen = root_len;
@@ -132,11 +176,21 @@ static int resolve_ci(char *path, size_t root_len) {
             char cand[2048];
             snprintf(cand, sizeof cand, "%s/%s", out, comp);
             if (stat(cand, &st) != 0) {
+                struct stat ds;
+                int have_ds = olen && stat(out, &ds) == 0, found = 0;
                 DIR *d = opendir(olen ? out : "/");
                 if (d) {
                     struct dirent *de;
-                    while ((de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); break; }
+                    while ((de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); found = 1; break; }
                     closedir(d);
+                }
+                if (d && have_ds && !found) {          /* nothing below a missing component can exist */
+                    char dir[2048];
+                    snprintf(dir, sizeof dir, "%s", out);
+                    snprintf(out + olen, sizeof out - olen, "/%s", p);
+                    miss_note(path, out, dir, &ds);
+                    exists = 0;
+                    break;
                 }
             }
         }
@@ -380,7 +434,7 @@ static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, u
     case 4: flags |= O_CREAT; break;                    /* OPEN_ALWAYS */
     case 5: flags |= O_TRUNC; break;                    /* TRUNCATE_EXISTING */
     }
-    if (confirmed_missing && !(flags & O_CREAT)) {
+    if (is_game && confirmed_missing && !(flags & O_CREAT)) {
         tm_set_last_error(2);
         return 0xFFFFFFFFu;
     }

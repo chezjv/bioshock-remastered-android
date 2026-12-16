@@ -257,10 +257,10 @@ pub extern "C" fn ac_jit_set_relaxed_range(lo: u32, hi: u32) {
     lower::set_relaxed_range(lo, hi);
 }
 
-/// Guest functions in `lo..hi` get lighter barriers, same disk cache (lower::set_light_range). Before init.
+/// Guest functions in `lo..hi` get lighter barriers, same disk cache (lower::add_light_range). Before init.
 #[no_mangle]
-pub extern "C" fn ac_jit_set_light_range(lo: u32, hi: u32) {
-    lower::set_light_range(lo, hi);
+pub extern "C" fn ac_jit_add_light_range(lo: u32, hi: u32) {
+    lower::add_light_range(lo, hi);
 }
 
 #[no_mangle]

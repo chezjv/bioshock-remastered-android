@@ -89,21 +89,17 @@ fn relax_fences(code: &mut [u8], relaxed: bool) {
     }
 }
 
-static LIGHT_LO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static LIGHT_HI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LIGHT: std::sync::RwLock<Vec<(u32, u32)>> = std::sync::RwLock::new(Vec::new());
 
 /// Guest functions in `[lo, hi)` keep only the store-store half of each barrier pair. Unlike the
 /// relaxed range this is applied when the code goes into memory, freshly translated or from the
 /// disk cache, so the cache stays the same with and without it.
-pub fn set_light_range(lo: u32, hi: u32) {
-    LIGHT_LO.store(lo, std::sync::atomic::Ordering::Relaxed);
-    LIGHT_HI.store(hi, std::sync::atomic::Ordering::Relaxed);
+pub fn add_light_range(lo: u32, hi: u32) {
+    LIGHT.write().unwrap().push((lo, hi));
 }
 
 pub fn lighten_fences(va: u32, code: &mut [u8]) {
-    if va < LIGHT_LO.load(std::sync::atomic::Ordering::Relaxed)
-        || va >= LIGHT_HI.load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if !LIGHT.read().unwrap().iter().any(|&(lo, hi)| va >= lo && va < hi) {
         return;
     }
     let mut i = 0;
