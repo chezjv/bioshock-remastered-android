@@ -309,12 +309,42 @@ typedef struct {
 /* Saved games completely written so far (the .bsb file, closed after writing): the app shows a message. */
 static int g_saves_written;
 int tm_saves_written(void) { return __atomic_load_n(&g_saves_written, __ATOMIC_RELAXED); }
+/* The game deletes X.bsb before it writes the new one, seconds later: a crash in between lost the save.
+ * The old file is kept as X.bsb.prev until the new one is complete; an interrupted save (X.bsh still
+ * there) is undone at the next start. */
+static int is_save_file(const char *p) { size_t n = strlen(p); return n > 4 && !strcasecmp(p + n - 4, ".bsb"); }
+static int delete_host_file(const char *host) {
+    struct stat st; char prev[2100];
+    if (is_save_file(host) && stat(host, &st) == 0 && st.st_size > 0) {
+        snprintf(prev, sizeof prev, "%s.prev", host);
+        if (rename(host, prev) == 0) return 0;
+    }
+    return unlink(host);
+}
+void tm_restore_interrupted_saves(void) {
+    char dir[2048], prev[2400], bsb[2400], bsh[2400]; struct stat st;
+    tm_path_to_host("C:\\Users\\Player\\Documents\\BioshockHD\\Bioshock\\SaveGames", dir, sizeof dir);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d)) != NULL;) {
+        size_t n = strlen(e->d_name);
+        if (n < 10 || n > 250 || strcasecmp(e->d_name + n - 9, ".bsb.prev")) continue;
+        snprintf(prev, sizeof prev, "%s/%s", dir, e->d_name);
+        snprintf(bsb, sizeof bsb, "%s/%.*s", dir, (int)(n - 5), e->d_name);
+        snprintf(bsh, sizeof bsh, "%s/%.*s.bsh", dir, (int)(n - 9), e->d_name);
+        if (stat(bsh, &st) == 0) {                     /* the new save was never finished */
+            if (rename(prev, bsb) == 0) { unlink(bsh); TM_WARN("interrupted save undone: %.*s is back", (int)(n - 5), e->d_name); }
+        } else unlink(prev);                           /* the player deleted this save */
+    }
+    closedir(d);
+}
 static void note_saved_game(const tm_file *f) {
     size_t n = strlen(f->path);
     struct stat st;
     if (n < 4 || strcasecmp(f->path + n - 4, ".bsb") || f->fd < 0) return;
     if ((fcntl(f->fd, F_GETFL) & O_ACCMODE) == O_RDONLY || fstat(f->fd, &st) != 0 || st.st_size == 0) return;
     __atomic_fetch_add(&g_saves_written, 1, __ATOMIC_RELAXED);
+    char prev[2100]; snprintf(prev, sizeof prev, "%s.prev", f->path); unlink(prev);
     const char *b = strrchr(f->path, '/');
     TM_INFO("saved game written: %s (%lld bytes)", b ? b + 1 : f->path, (long long)st.st_size);
 }
@@ -895,7 +925,7 @@ static void shim_CreateDirectoryW(void) {
     RET(1, 2);
 }
 static void shim_RemoveDirectoryW(void) { char p[1024], host[2048]; tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), host, sizeof host); if (rmdir(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
-static void shim_DeleteFileW(void) { char p[1024], host[2048]; tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), host, sizeof host); if (unlink(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
+static void shim_DeleteFileW(void) { char p[1024], host[2048]; tm_path_to_host(tm_w2u(ARG(0), p, sizeof p), host, sizeof host); if (delete_host_file(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
 static int move_file(uint32_t a, uint32_t b, int replace) {
     char p[1024], q[1024], ha[2048], hb[2048]; struct stat st;
     tm_path_to_host(tm_w2u(a, p, sizeof p), ha, sizeof ha);
@@ -1120,7 +1150,7 @@ static void shim_CreateDirectoryA(void) {
     RET(1, 2);
 }
 static void shim_RemoveDirectoryA(void) { char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host); if (rmdir(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
-static void shim_DeleteFileA(void) { char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host); if (unlink(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
+static void shim_DeleteFileA(void) { char host[2048]; tm_path_to_host(ARGS(0), host, sizeof host); if (delete_host_file(host)) { tm_set_last_error(win_err(errno)); RET(0, 1); } RET(1, 1); }
 static void shim_MoveFileA(void) {
     char ha[2048], hb[2048]; struct stat st;
     tm_path_to_host(ARGS(0), ha, sizeof ha); tm_path_to_host(ARGS(1), hb, sizeof hb);
