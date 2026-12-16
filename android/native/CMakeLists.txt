@@ -23,13 +23,16 @@ endforeach()
 add_link_options("-Wl,-z,max-page-size=16384")
 
 add_subdirectory(${AC_ROOT}/gfx/dxvk dxvk)
-target_compile_options(tm_dxvk PRIVATE -march=armv8-a -moutline-atomics)
+# BSR_ARCH: a processor from 2018 on has the ARMv8.1 atomic instructions; called through a helper function
+# (-moutline-atomics) they cost DXVK's threads 3 to 25 %.
+set(BSR_ARCH "armv8.2-a" CACHE STRING "processor baseline of the native code")
+target_compile_options(tm_dxvk PRIVATE -march=${BSR_ARCH} -moutline-atomics)
 
 add_library(bsr_d3d11 STATIC ${AC_ROOT}/gfx/d3d11/d3d11_bridge.cpp)
 target_include_directories(bsr_d3d11 PRIVATE ${AC_ROOT}/runtime/include ${PCRECOMP}/runtime/recomp32 ${AC_ROOT}/gfx/d3d11)
 target_link_libraries(bsr_d3d11 PRIVATE tm_dxvk)
 target_compile_definitions(bsr_d3d11 PRIVATE ${COMMON_DEFS})
-target_compile_options(bsr_d3d11 PRIVATE -O3 -march=armv8-a -moutline-atomics -fno-stack-protector -g -w -fno-strict-aliasing -fsigned-char)
+target_compile_options(bsr_d3d11 PRIVATE -O3 -march=${BSR_ARCH} -moutline-atomics -fno-stack-protector -g -w -fno-strict-aliasing -fsigned-char)
 set_property(TARGET bsr_d3d11 PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 set(ADRENO_DIR "")
@@ -69,7 +72,7 @@ if(ADRENO_DIR)
   target_link_libraries(bioshockremastered PRIVATE adrenotools)
   target_link_options(bioshockremastered PRIVATE "-Wl,--exclude-libs,libadrenotools.a:liblinkernsbypass.a")
 endif()
-target_compile_options(bioshockremastered PRIVATE -O2 -march=armv8-a -moutline-atomics -fno-stack-protector -g -Wall -Wno-unused-parameter -Wno-missing-field-initializers -fno-strict-aliasing -fsigned-char)
+target_compile_options(bioshockremastered PRIVATE -O2 -march=${BSR_ARCH} -moutline-atomics -fno-stack-protector -g -Wall -Wno-unused-parameter -Wno-missing-field-initializers -fno-strict-aliasing -fsigned-char)
 target_link_libraries(bioshockremastered PRIVATE ${AC_JIT_LIB} bsr_d3d11 tm_dxvk vulkan aaudio log android m z)
 target_link_options(bioshockremastered PRIVATE "-Wl,-z,max-page-size=16384")
 set_target_properties(bioshockremastered PROPERTIES LINKER_LANGUAGE CXX)

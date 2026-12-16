@@ -64,6 +64,8 @@ pub unsafe extern "C" fn ac_jit_x87_recenter(c: *mut RecompCpu) {
 
 extern "C" {
     pub fn tm_machine_yield() -> i32;
+    #[cfg(target_os = "android")]
+    pub fn tm_now_ns_fast() -> u64;
     pub fn ac_jit_fatal_unimpl(va: u32, desc: *const core::ffi::c_char) -> !;
 }
 
@@ -463,9 +465,14 @@ pub unsafe extern "C" fn ac_jit_cpuid(c: *mut RecompCpu) {
 /// Virtual 1 GHz RDTSC via CLOCK_MONOTONIC (matching `guest_prelude.h`).
 #[no_mangle]
 pub unsafe extern "C" fn ac_jit_rdtsc(c: *mut RecompCpu) {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
-    let ticks = (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64);
+    #[cfg(target_os = "android")]
+    let ticks = tm_now_ns_fast();
+    #[cfg(not(target_os = "android"))]
+    let ticks = {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64)
+    };
     let cpu = &mut *c;
     cpu.c_eax = ticks as u32;
     cpu.c_edx = (ticks >> 32) as u32;

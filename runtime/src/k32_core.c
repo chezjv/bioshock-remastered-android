@@ -376,7 +376,7 @@ static void shim_GetSystemTimeAsFileTime(void) { uint64_t t = filetime_now(); me
  * to float.) */
 static uint64_t guest_uptime_ns(void) {
     static uint64_t origin; static int mode = -1;
-    uint64_t now = tm_now_ns();
+    uint64_t now = tm_now_ns_fast();
     if (mode < 0) {
         const char *e = getenv("TM_TIME_BASE");
         mode = e && !strcmp(e, "boot") ? 0 : 1;

@@ -17,6 +17,8 @@
 #define __USE_GNU 1
 #include <dlfcn.h>
 #include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
 
 /* ------------------------------------------------ guest machine state */
 #ifdef RECOMP_CPU_STRUCT
@@ -706,6 +708,38 @@ static tm_waiter *waiter_self(void) {
     return &t_waiter;
 }
 
+/* Parallel JIT: the machine lock only guards the shims, held for a microsecond or so at a time, thousands of
+ * times per frame by the render thread. With a plain mutex every meeting of two threads put one to sleep and
+ * cost the other a wake-up system call (7 % of the render thread). Wait a moment first, sleep only then.
+ * g_spin_state: 0 free, 1 held, 2 held and somebody may sleep. BSR_NO_SPIN_LOCK=1 gives the mutex back. */
+static int g_spin_state;
+static int spin_on(void) {
+    static int v = -1;
+    if (__builtin_expect(v < 0, 0)) { const char *e = getenv("BSR_NO_SPIN_LOCK"); v = !(e && *e && strcmp(e, "0")); }
+    return v;
+}
+static inline void spin_pause(void) {
+#ifdef __aarch64__
+    __asm__ volatile("isb" ::: "memory");         /* a few dozen cycles; `yield` does nothing on these cores */
+#endif
+}
+static void spin_lock(void) {
+    int s = 0;
+    if (__atomic_compare_exchange_n(&g_spin_state, &s, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    for (int i = 0; i < 200; i++) {
+        spin_pause();
+        if (__atomic_load_n(&g_spin_state, __ATOMIC_RELAXED)) continue;
+        s = 0;
+        if (__atomic_compare_exchange_n(&g_spin_state, &s, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
+    while (__atomic_exchange_n(&g_spin_state, 2, __ATOMIC_ACQUIRE))
+        syscall(SYS_futex, &g_spin_state, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
+}
+static void spin_unlock(void) {
+    if (__atomic_exchange_n(&g_spin_state, 0, __ATOMIC_RELEASE) == 2)
+        syscall(SYS_futex, &g_spin_state, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+
 static pthread_mutex_t g_mach_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mach_held;
 static tm_waiter *g_mach_head, *g_mach_tail;
@@ -728,7 +762,7 @@ void tm_machine_lock(void) {
     if (t_holds) tm_fatal("machine lock re-entered");
 #ifdef AC_LAZY_JIT
     if (tm_parallel_jit_enabled()) {
-        pthread_mutex_lock(&g_mach_mu);
+        if (spin_on()) spin_lock(); else pthread_mutex_lock(&g_mach_mu);
         t_holds = 1;
         return;
     }
@@ -753,7 +787,7 @@ void tm_machine_unlock(void) {
     t_holds = 0;
 #ifdef AC_LAZY_JIT
     if (tm_parallel_jit_enabled()) {
-        pthread_mutex_unlock(&g_mach_mu);
+        if (spin_on()) spin_unlock(); else pthread_mutex_unlock(&g_mach_mu);
         return;
     }
 #endif
@@ -961,6 +995,24 @@ static tm_waiter *g_sync_waiters;     /* threads blocked in tm_sync_wait*, under
 uint64_t tm_now_ns(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+/* The same clock for the game's own time calls, which it makes thousands of times per frame: between two real
+ * readings (15 ms apart at most, per thread) the processor's counter gives the time since the last one. */
+uint64_t tm_now_ns_fast(void) {
+#ifdef __aarch64__
+    static __thread uint64_t t_c0, t_ns0, t_last;
+    static uint64_t freq;
+    uint64_t c, f = __atomic_load_n(&freq, __ATOMIC_RELAXED);
+    if (!f) { __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); __atomic_store_n(&freq, f, __ATOMIC_RELAXED); }
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(c) :: "memory");
+    if (f < 1000000 || !t_ns0 || c - t_c0 > f / 64) { t_ns0 = tm_now_ns(); t_c0 = c; }
+    uint64_t ns = t_ns0 + (c - t_c0) * 1000000000ull / (f ? f : 1);
+    if (ns < t_last) ns = t_last;                 /* never backwards across a new reading */
+    return t_last = ns;
+#else
+    return tm_now_ns();
+#endif
 }
 
 void tm_sync_lock(void) { pthread_mutex_lock(&g_sync_mu); }

@@ -2287,10 +2287,11 @@ static void lazy_pre_draw_slow(int kind, uint32_t count, uint32_t start, int32_t
 }
 extern "C" uint32_t tm_map_begin(uint32_t res, uint32_t sub, void* host, uint32_t total, uint32_t type, int is_buffer) {
     std::lock_guard<std::mutex> l(g_map_mu);
-    MapRec& m = g_maps[map_key(res, sub)];
+    MapRec* known = sub == 0 && g_lazy_count ? lazy_find(res) : nullptr;       // the busy buffers: no hash tables
+    MapRec& m = known ? *known : g_maps[map_key(res, sub)];
     if (!m.gbuf) { uint32_t& subs = g_map_subs[res]; if (sub >= subs) subs = sub + 1; }
     bool append = type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE;
-    if (type != D3D11_MAP_READ) ib_shadow_drop(res);   // written through Map from now on: the staging copy is the mirror
+    if (!known && type != D3D11_MAP_READ) ib_shadow_drop(res);   // written through Map from now on: the staging copy is the mirror
     // A lazily flushed buffer that is suddenly used another way gets its pending data first.
     if (m.lazy && m.dirty && (!append || m.cap < total)) lazy_whole(m);
     if (m.gbuf && m.cap < total) { tm_gfree(m.gbuf); m.gbuf = 0; m.valid = false; }
@@ -2324,6 +2325,8 @@ extern "C" int tm_map_shadow_valid(uint32_t res, uint32_t sub) {
 }
 extern "C" void tm_map_flush(uint32_t res, uint32_t sub) {
     std::lock_guard<std::mutex> l(g_map_mu);
+    if (MapRec* k = sub == 0 && g_lazy_count ? lazy_find(res) : nullptr)
+        if (k->lazy && k->write && k->host) { k->dirty = true; k->nfl = 0; g_stats.note(res, k->total, 0); return; }
     auto it = g_maps.find(map_key(res, sub));
     if (it == g_maps.end()) return;
     MapRec& m = it->second;
