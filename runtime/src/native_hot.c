@@ -91,6 +91,7 @@ static void nh_add_unique(void) {
 #define HO_RELEASE     0x10BC4930u
 #define HO_FLUSH       0x10BC4860u
 #define HO_LASTPASS    0x10CBB7E0u
+#define HO_STUBS       0x114C57A0u        /* zero padding behind .text: the translator only takes code from there */
 #define HO_RET_WAIT    0x10BCD836u
 #define HO_RET_RELEASE 0x10BD0168u
 
@@ -183,8 +184,7 @@ static void ho_last_pass(void) {                       /* ecx = scene, 2 argumen
 }
 
 /* push ebp / mov ebp, esp / jmp va+3: the original function behind an override of its first address. */
-static uint32_t ho_stub(uint32_t va) {
-    uint32_t s = tm_galloc(16);
+static uint32_t ho_stub(uint32_t s, uint32_t va) {
     uint8_t *p = (uint8_t *)G2H(s);
     uint32_t rel = va + 3u - (s + 8u);
     p[0] = 0x55; p[1] = 0x8B; p[2] = 0xEC; p[3] = 0xE9; memcpy(p + 4, &rel, 4);
@@ -201,7 +201,9 @@ static void ho_install(void) {
         { HO_FLUSH, s3, ho_pair_flush }, { HO_LASTPASS, s4, ho_last_pass } };
     if (env_on("BSR_NO_HUD_OVERLAP")) return;
     for (int i = 0; i < 4; i++) if (memcmp(G2H(f[i].va), f[i].sig, sizeof s1)) return;
-    ho_stub_flush = ho_stub(HO_FLUSH); ho_stub_pass = ho_stub(HO_LASTPASS);
+    for (uint32_t i = 0; i < 32u; i++) if (rd8(HO_STUBS + i)) return;
+    ho_stub_flush = ho_stub(HO_STUBS, HO_FLUSH); ho_stub_pass = ho_stub(HO_STUBS + 16u, HO_LASTPASS);
+    ac_jit_set_uncached_range(HO_STUBS, HO_STUBS + 32u);
     for (int i = 0; i < 4; i++) {
         ac_jit_set_uncached_range(f[i].va, f[i].va + 1u);
         tm_add_override_lockfree(f[i].va, f[i].fn);
