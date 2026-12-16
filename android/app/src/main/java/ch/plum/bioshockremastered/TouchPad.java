@@ -218,6 +218,7 @@ public class TouchPad extends View {
                     postDelayed(new Runnable() { @Override public void run() {
                         if (kb.pointer != held || !kb.keyDown) return;      /* released before the hold elapsed */
                         MainActivity.nativeKey(-kb.bit | KEY_GAME, true);
+                        MainActivity.onQuickKey(kb.bit == KEY_F8);
                         postDelayed(new Runnable() { @Override public void run() { MainActivity.nativeKey(-kb.bit | KEY_GAME, false); } }, 150);
                     } }, KEY_HOLD_MS);
                 }

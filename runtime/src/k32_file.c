@@ -252,8 +252,21 @@ typedef struct {
     size_t rbuf_len;     /* valid bytes in rbuf */
     pthread_mutex_t mu;
 } tm_file;
+/* Saved games completely written so far (the .bsb file, closed after writing): the app shows a message. */
+static int g_saves_written;
+int tm_saves_written(void) { return __atomic_load_n(&g_saves_written, __ATOMIC_RELAXED); }
+static void note_saved_game(const tm_file *f) {
+    size_t n = strlen(f->path);
+    struct stat st;
+    if (n < 4 || strcasecmp(f->path + n - 4, ".bsb") || f->fd < 0) return;
+    if ((fcntl(f->fd, F_GETFL) & O_ACCMODE) == O_RDONLY || fstat(f->fd, &st) != 0 || st.st_size == 0) return;
+    __atomic_fetch_add(&g_saves_written, 1, __ATOMIC_RELAXED);
+    const char *b = strrchr(f->path, '/');
+    TM_INFO("saved game written: %s (%lld bytes)", b ? b + 1 : f->path, (long long)st.st_size);
+}
 static void file_destroy(tm_object *o) {
     tm_file *f = (tm_file *)o;
+    note_saved_game(f);
     free(f->rbuf);
     pthread_mutex_destroy(&f->mu);
     if (f->fd >= 0) close(f->fd);

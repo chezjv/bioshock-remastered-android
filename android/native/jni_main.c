@@ -309,6 +309,12 @@ JNIEXPORT void JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeSetSur
     if (w) ANativeWindow_release(w);
 }
 
+int tm_saves_written(void);
+JNIEXPORT jint JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeSavesWritten(JNIEnv *env, jclass c) {
+    (void)env; (void)c;
+    return tm_saves_written();
+}
+
 JNIEXPORT jint JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativePresentCount(JNIEnv *env, jclass c) {
     (void)env; (void)c;
     uint32_t n = tm_gfx_present_count();
