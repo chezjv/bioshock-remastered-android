@@ -1755,6 +1755,8 @@ extern "C" void tm_gfx_set_max_fps(int fps) { g_fps_override.store(fps); }
  *   TM_PRIME (default 1): above 60 fps the thread binds itself to the CPUs with the highest
  *     maximum clock (only when those are not all CPUs anyway); TM_PRIME=2 binds the render
  *     thread and the Flash thread, which run one after the other, at any frame rate;
+ *     TM_PRIME=3 only the render thread (for BSR_HUD_OVERLAP=1, where both run together).
+ *     "setprop debug.bsr.prime 0|2|3" switches while the game runs;
  *   TM_ADPF (default 1): an Android performance hint session (Android 13+, libandroid,
  *     loaded at runtime) gets the frame budget as its target and every frame's work time,
  *     so the scheduler raises the clock before frames run late. */
@@ -1771,9 +1773,12 @@ typedef int (*adpf_update_t)(void*, int64_t);
 typedef int (*adpf_report_t)(void*, int64_t);
 adpf_update_t g_adpf_update; adpf_report_t g_adpf_report; void* g_adpf;
 int64_t g_adpf_target;
+void cpu_unbind(int tid) {
+    cpu_set_t set; CPU_ZERO(&set);
+    for (int i = 0; i < 64; i++) CPU_SET(i, &set);
+    sched_setaffinity(tid, sizeof set, &set);
+}
 void cpu_prime_bind(int tid = 0) {
-    const char* e = getenv("TM_PRIME");
-    if (e && *e == '0') return;
     long best = 0, f[64]; int n = 0;
     for (; n < 64; n++) {
         char path[96]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", n);
@@ -1827,13 +1832,22 @@ static void cpu_frame(uint64_t work_ns, int fps) {
     int64_t target = fps > 0 ? 1000000000ll / fps : 16666667ll;
     // The prime cores only for more than 60 fps: a 60 fps frame (~5 ms of work) fits the mid
     // cores, which run cooler (the panel drops to 60 Hz anyway once the device is warm).
-    static int bound;
-    if (!bound && fps > 60) { bound = 1; cpu_prime_bind(); }
-    static int always = -1; static uint32_t frames;
-    if (always < 0) { const char* e = getenv("TM_PRIME"); always = e && *e == '2'; }
-    if (always && ++frames == 300) {                // the Flash thread exists by then
-        if (!bound) { bound = 1; cpu_prime_bind(); }
-        if (int tid = find_thread("Flash_Update")) cpu_prime_bind(tid);
+    static int bound; static int mode = -1; static uint32_t frames; static char last[PROP_VALUE_MAX];
+    if (mode < 0) { const char* e = getenv("TM_PRIME"); mode = e && *e >= '0' && *e <= '3' ? *e - '0' : 1; }
+    if (mode == 1 && !bound && fps > 60) { bound = 1; cpu_prime_bind(); }
+    bool place = ++frames == 300 && mode >= 2;      // the Flash thread exists by then
+    if (frames > 300 && (frames & 63) == 0) {
+        char v[PROP_VALUE_MAX] = "";
+        if (__system_property_get("debug.bsr.prime", v) > 0 && strcmp(v, last)) {
+            strcpy(last, v);
+            if (*v >= '0' && *v <= '3') { mode = *v - '0'; place = true; }
+        }
+    }
+    if (place) {
+        int flash = find_thread("Flash_Update");
+        if (mode >= 2) cpu_prime_bind(); else cpu_unbind(0);
+        if (flash) { if (mode == 2) cpu_prime_bind(flash); else cpu_unbind(flash); }
+        TM_INFO("cpu: placement mode %d", mode);
     }
     if (!init) { init = 1; adpf_open(target); }
     if (!g_adpf) return;

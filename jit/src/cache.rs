@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 /// Guest ranges whose translations never come from, nor go to, the disk cache: the runtime
-/// patches or overrides guest code there (`ac_jit_set_uncached_range`, up to 8 ranges, before init).
-const UNCACHED_MAX: usize = 8;
+/// patches or overrides guest code there (`ac_jit_set_uncached_range`, up to 16 ranges, before init).
+const UNCACHED_MAX: usize = 16;
 #[allow(clippy::declare_interior_mutable_const)]
 const RANGE_ZERO: AtomicU32 = AtomicU32::new(0);
 static UNCACHED_LO: [AtomicU32; UNCACHED_MAX] = [RANGE_ZERO; UNCACHED_MAX];

@@ -13,6 +13,9 @@
 #ifdef __aarch64__
 #include <arm_neon.h>
 #endif
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #define NH_HASH       0x10E5BE70u         /* uint32 hash(ecx = chars, edx = length), case-insensitive */
 #define NH_ADDUNIQUE  0x10D513B0u         /* int TArray<int>::AddUniqueItem(ecx = array, const int *item), ret 4 */
@@ -71,6 +74,142 @@ static void nh_add_unique(void) {
     g_esp += 8u;
 }
 
+/* ---- HUD update next to the 3D passes -------------------------------------------------------------
+ * A frame of the GOG build: the main thread starts the "Flash Update" thread (HUD and menus, 10-16 ms
+ * here), waits for it, and only then hands the frame to the render thread. The render thread reads the
+ * Flash movies in its last pass only (10CBB7E0: full-screen movie, HUD, canvas). So the wait moves there:
+ *   main    10DC6390 at 10BCD836   does not wait; the frame goes to the render thread at once
+ *   render  10CBB7E0               waits for the Flash thread before the last pass
+ *   main    10BC4930 at 10BD0168   waits for it before the next game tick, which calls into the movies
+ *   Flash   10BC4860               starting or stopping a movie first waits for an idle render thread;
+ *                                  the render thread waiting before its last pass counts as idle
+ * BSR_HUD_OVERLAP=1 turns it on, "setprop debug.bsr.hud 0|1" switches it while the game runs. A wait of
+ * more than two seconds turns it off for good instead of hanging the game. */
+#define HO_FLASH_JOB   0x11BD2830u        /* Flash job: +4 = its pair of events */
+#define HO_RENDER_PAIR 0x11BD2168u        /* the render thread's pair: +8 owned, +C start, +10 done */
+#define HO_WAIT        0x10DC6390u
+#define HO_RELEASE     0x10BC4930u
+#define HO_FLUSH       0x10BC4860u
+#define HO_LASTPASS    0x10CBB7E0u
+#define HO_RET_WAIT    0x10BCD836u
+#define HO_RET_RELEASE 0x10BD0168u
+
+static int ho_on, ho_dead, ho_active, ho_parked;       /* __atomic */
+static uint32_t ho_main_tid, ho_stub_flush, ho_stub_pass;
+static uint64_t ho_ns_render, ho_ns_main; static uint32_t ho_n, ho_flushes;
+
+static uint32_t ev_wait(uint32_t ev, uint32_t ms) { return tm_call_guest_this(rd32(rd32(ev) + 0x14u), ev, 1, ms); }
+static void ev_set(uint32_t ev) { tm_call_guest_this(rd32(rd32(ev) + 8u), ev, 0); }
+
+static uint32_t ho_flash_pair(void) { uint32_t j = rd32(HO_FLASH_JOB); return j ? rd32(j + 4u) : 0; }
+
+/* Waits until the Flash job is done and leaves its "done" event set for the next one. */
+static uint64_t ho_wait_flash(const char *who) {
+    uint64_t t0 = tm_now_ns();
+    uint32_t pair = ho_flash_pair(), ev = pair ? rd32(pair + 0x10u) : 0;
+    if (!ev) return 0;
+    if (ev_wait(ev, 2000u)) ev_set(ev);
+    else if (!__atomic_exchange_n(&ho_dead, 1, __ATOMIC_ACQ_REL))
+        TM_INFO("HUD overlap: the %s thread waited 2 s for the Flash thread, off from now on", who);
+    return tm_now_ns() - t0;
+}
+
+static void ho_poll(void) {
+#ifdef __ANDROID__
+    static char last[PROP_VALUE_MAX];
+    char v[PROP_VALUE_MAX] = "";
+    if (__system_property_get("debug.bsr.hud", v) > 0 && strcmp(v, last)) {
+        strcpy(last, v); ho_on = v[0] == '1';
+        TM_INFO("HUD overlap %s", ho_on ? "on" : "off");
+    }
+#endif
+}
+
+static void ho_pair_wait(void) {                       /* ecx = pair of events */
+    uint32_t self = g_ecx;
+    if (rd32(g_esp) == HO_RET_WAIT && self == ho_flash_pair() && ho_main_tid == tm_thread_id()) {
+        static uint32_t k;
+        if ((++k & 31u) == 0) ho_poll();
+        if (ho_on && !__atomic_load_n(&ho_dead, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&ho_parked, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&ho_active, 1, __ATOMIC_SEQ_CST);
+            RET(0, 0);                                 /* "owned" stays 0: the release that follows does nothing */
+        }
+    }
+    ev_wait(rd32(self + 0x10u), 0xFFFFFFFFu);
+    wr32(self + 8u, 1u);
+    RET(0, 0);
+}
+
+static void ho_pair_release(void) {                    /* ecx = pair of events */
+    uint32_t self = g_ecx, ret = rd32(g_esp);
+    if (rd32(self + 8u)) { ev_set(rd32(self + 0x10u)); wr32(self + 8u, 0u); }
+    if (ret == HO_RET_RELEASE) {
+        ho_main_tid = tm_thread_id();
+        if (__atomic_load_n(&ho_active, __ATOMIC_ACQUIRE)) {
+            ho_ns_main += ho_wait_flash("main");
+            __atomic_store_n(&ho_active, 0, __ATOMIC_RELEASE);
+            if (++ho_n >= 600u) {
+                TM_INFO("HUD overlap: last pass waited %.1f ms, main %.1f ms per frame, %u flushes",
+                        (double)ho_ns_render / 1e6 / ho_n, (double)ho_ns_main / 1e6 / ho_n, ho_flushes);
+                ho_ns_render = ho_ns_main = 0; ho_n = ho_flushes = 0;
+            }
+        }
+    }
+    RET(0, 0);
+}
+
+static void ho_pair_flush(void) {                      /* ecx = pair of events; waits, pumping messages */
+    uint32_t self = g_ecx;
+    if (self == rd32(HO_RENDER_PAIR) && tm_thread_id() != ho_main_tid && __atomic_load_n(&ho_active, __ATOMIC_SEQ_CST)) {
+        ho_flushes++;
+        for (;;) {
+            if (__atomic_load_n(&ho_parked, __ATOMIC_ACQUIRE)) RET(0, 0);
+            if (ev_wait(rd32(self + 0x10u), 1u)) { wr32(self + 8u, 1u); RET(0, 0); }
+        }
+    }
+    uint32_t r = tm_call_guest_this(ho_stub_flush, self, 0);
+    RET(r, 0);
+}
+
+static void ho_last_pass(void) {                       /* ecx = scene, 2 arguments, ret 8 */
+    uint32_t self = g_ecx, a0 = ARG(0), a1 = ARG(1);
+    if (__atomic_load_n(&ho_active, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&ho_parked, 1, __ATOMIC_SEQ_CST);
+        ho_ns_render += ho_wait_flash("render");
+    }
+    uint32_t r = tm_call_guest_this(ho_stub_pass, self, 2, a0, a1);
+    RET(r, 2);
+}
+
+/* push ebp / mov ebp, esp / jmp va+3: the original function behind an override of its first address. */
+static uint32_t ho_stub(uint32_t va) {
+    uint32_t s = tm_galloc(16);
+    uint8_t *p = (uint8_t *)G2H(s);
+    uint32_t rel = va + 3u - (s + 8u);
+    p[0] = 0x55; p[1] = 0x8B; p[2] = 0xEC; p[3] = 0xE9; memcpy(p + 4, &rel, 4);
+    return s;
+}
+
+static void ho_install(void) {
+    static const uint8_t s1[] = { 0x56, 0x8B, 0xF1, 0x6A, 0xFF, 0x8B, 0x4E, 0x10, 0x8B, 0x01, 0xFF, 0x50, 0x14, 0xC7 };
+    static const uint8_t s2[] = { 0x56, 0x8B, 0xF1, 0x83, 0x7E, 0x08, 0x00, 0x74, 0x0F, 0x8B, 0x4E, 0x10, 0x8B, 0x01 };
+    static const uint8_t s3[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x20, 0x53, 0x8B, 0xD9, 0x6A, 0x02, 0x8B, 0x4B, 0x10 };
+    static const uint8_t s4[] = { 0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x28, 0xD9, 0xE8, 0x56, 0x57, 0x8B };
+    static const struct { uint32_t va; const uint8_t *sig; tm_shim_fn fn; } f[4] = {
+        { HO_WAIT, s1, ho_pair_wait }, { HO_RELEASE, s2, ho_pair_release },
+        { HO_FLUSH, s3, ho_pair_flush }, { HO_LASTPASS, s4, ho_last_pass } };
+    if (env_on("BSR_NO_HUD_OVERLAP")) return;
+    for (int i = 0; i < 4; i++) if (memcmp(G2H(f[i].va), f[i].sig, sizeof s1)) return;
+    ho_stub_flush = ho_stub(HO_FLUSH); ho_stub_pass = ho_stub(HO_LASTPASS);
+    for (int i = 0; i < 4; i++) {
+        ac_jit_set_uncached_range(f[i].va, f[i].va + 1u);
+        tm_add_override_lockfree(f[i].va, f[i].fn);
+    }
+    ho_on = env_on("BSR_HUD_OVERLAP");
+    TM_INFO("HUD overlap: installed, %s", ho_on ? "on" : "off (BSR_HUD_OVERLAP=1 or setprop debug.bsr.hud 1)");
+}
+
 /* Before ac_jit_init, like tm_native_zlib_install. */
 void tm_native_hot_install(uint32_t image_base) {
     static const uint8_t sig1[] = { 0x55, 0x8B, 0xEC, 0x51, 0x56, 0x8B, 0xF2, 0x8B, 0xC1, 0x57, 0x89, 0x45, 0xFC, 0xBF, 0x05, 0x15 };
@@ -78,6 +217,7 @@ void tm_native_hot_install(uint32_t image_base) {
     static const uint8_t sig3[] = { 0x55, 0x8B, 0xEC, 0x51, 0x53, 0x8B, 0x5D, 0x08 };
     if (image_base != 0x10900000u || memcmp(G2H(NH_HASH), sig1, sizeof sig1)) return;
     if (!env_on("BSR_NO_RELAXED")) ac_jit_set_relaxed_range(NH_FLASH_LO, NH_FLASH_HI);
+    ho_install();
     if (env_on("BSR_NO_NATIVE_HOT")) return;
     ac_jit_set_uncached_range(NH_HASH, NH_HASH + 1);
     tm_add_override_lockfree(NH_HASH, nh_hash);
