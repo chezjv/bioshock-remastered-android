@@ -212,6 +212,47 @@ static void ho_install(void) {
     TM_INFO("HUD overlap: installed, %s", ho_on ? "on" : "off (BSR_HUD_OVERLAP=1 or setprop debug.bsr.hud 1)");
 }
 
+/* ---- Damaged array header -------------------------------------------------------------------------
+ * Script values are copied property by property. Seen once, during a QuickSave: an array of 4 elements
+ * whose count had been overwritten with a float (7689.66), so the copy asked for 1.2 GB and crashed. Who
+ * wrote it is not known. A count above the allocated size can never be right: it is put back (to the
+ * allocated size, or to 0 when the elements own memory) and the surroundings go to the log.
+ * BSR_NO_ARRAYFIX=1 keeps the game's code. */
+#define AF_COPY  0x10DA8A40u              /* UArrayProperty copy: ecx = property, (dest, src, owner), ret 12 */
+#define AF_STUB  0x114C57C0u
+static uint32_t af_stub;
+
+static void af_copy(void) {
+    uint32_t self = g_ecx, dst = ARG(0), src = ARG(1), own = ARG(2);
+    int32_t num = (int32_t)rd32(src + 4u), max = (int32_t)rd32(src + 8u);
+    if ((num < 0 || num > max) && max >= 0 && max <= 0x100000) {
+        static int n;
+        uint32_t inner = rd32(self + 0x9Cu), owns = rd32(inner + 0x54u) & 0x400000u;
+        int32_t good = owns || !rd32(src) ? 0 : max;
+        if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 10) {
+            TM_WARN("array %08X: count %08X above its size %d, set to %d (element %u bytes, property %08X, thread %u)",
+                    src, (uint32_t)num, max, good, rd32(inner + 0x50u), self, tm_thread_id());
+            for (uint32_t a = src - 64u; a < src + 64u; a += 32u)
+                TM_WARN("  %08X: %08X %08X %08X %08X %08X %08X %08X %08X", a, rd32(a), rd32(a + 4u), rd32(a + 8u),
+                        rd32(a + 12u), rd32(a + 16u), rd32(a + 20u), rd32(a + 24u), rd32(a + 28u));
+        }
+        wr32(src + 4u, (uint32_t)good);
+    }
+    uint32_t r = tm_call_guest_this(af_stub, self, 3, dst, src, own);
+    RET(r, 3);
+}
+
+static void af_install(void) {
+    static const uint8_t sig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x8B, 0x81, 0x9C, 0x00, 0x00, 0x00, 0x53, 0x8B, 0x58, 0x50 };
+    if (env_on("BSR_NO_ARRAYFIX") || memcmp(G2H(AF_COPY), sig, sizeof sig)) return;
+    for (uint32_t i = 0; i < 16u; i++) if (rd8(AF_STUB + i)) return;
+    af_stub = ho_stub(AF_STUB, AF_COPY);
+    ac_jit_set_uncached_range(AF_STUB, AF_STUB + 16u);
+    ac_jit_set_uncached_range(AF_COPY, AF_COPY + 1u);
+    tm_add_override_lockfree(AF_COPY, af_copy);
+    TM_INFO("array copy guard installed");
+}
+
 /* Before ac_jit_init, like tm_native_zlib_install. */
 void tm_native_hot_install(uint32_t image_base) {
     static const uint8_t sig1[] = { 0x55, 0x8B, 0xEC, 0x51, 0x56, 0x8B, 0xF2, 0x8B, 0xC1, 0x57, 0x89, 0x45, 0xFC, 0xBF, 0x05, 0x15 };
@@ -228,6 +269,7 @@ void tm_native_hot_install(uint32_t image_base) {
         ac_jit_add_light_range(0x10F0AC30u, 0x10F0AC31u);
     }
     ho_install();
+    af_install();
     if (env_on("BSR_NO_NATIVE_HOT")) return;
     ac_jit_set_uncached_range(NH_HASH, NH_HASH + 1);
     tm_add_override_lockfree(NH_HASH, nh_hash);

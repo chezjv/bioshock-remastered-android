@@ -23,7 +23,7 @@ jobs:
       - name: Fast checks (Rust JIT type-check, C syntax of the runtime)
         run: |
           (cd jit && cargo check --lib)
-          for f in runtime/src/fc2_msvcrt.c runtime/src/loader.c runtime/src/core.c runtime/src/bsi_shims.c; do
+          for f in runtime/src/fc2_msvcrt.c runtime/src/loader.c runtime/src/core.c runtime/src/bsi_shims.c runtime/src/native_hot.c runtime/src/k32_file.c; do
             clang -fsyntax-only -w -Iruntime/include -DAC_LAZY_JIT "$f" || echo "::warning::host syntax check of $f failed (the Android build decides)"
           done
 

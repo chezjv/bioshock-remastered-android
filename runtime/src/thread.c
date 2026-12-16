@@ -373,6 +373,7 @@ int tm_run(const char *exe_path) {
     if (tm_mem_init() != 0) return 90;
     tm_shims_register_all();
     if (tm_load_image(exe_path) != 0) return 91;
+    tm_restore_interrupted_saves();
     tm_bind_imports();
     tm_machine_lock();
     tm_thread_attach_main(16u << 20);
