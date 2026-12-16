@@ -6,13 +6,11 @@ android {
     ndkVersion = "27.3.13750724"
     buildToolsVersion = "35.0.0"
     defaultConfig {
-        // Fork build: its own application id (and signing key), so that it installs next to
-        // the official release instead of replacing it. The Java package stays the same.
-        applicationId = "ch.plum.bioshockremastered.gog"
+        applicationId = "ch.plum.bioshockremastered"
         minSdk = 29
         targetSdk = 35
         versionCode = 2
-        versionName = "0.1.1-gog1"
+        versionName = "0.1.1"
         ndk { abiFilters += "arm64-v8a" }
     }
     // libbioshockremastered.so (clean-room runtime + Lazy JIT or local self-built AOT bundle)

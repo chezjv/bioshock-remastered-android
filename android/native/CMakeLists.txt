@@ -23,9 +23,10 @@ endforeach()
 add_link_options("-Wl,-z,max-page-size=16384")
 
 add_subdirectory(${AC_ROOT}/gfx/dxvk dxvk)
-# BSR_ARCH: a processor from 2018 on has the ARMv8.1 atomic instructions; called through a helper function
-# (-moutline-atomics) they cost DXVK's threads 3 to 25 %.
-set(BSR_ARCH "armv8.2-a" CACHE STRING "processor baseline of the native code")
+# BSR_ARCH: the baseline stays ARMv8.0. With -DBSR_ARCH=armv8.2-a (processors from 2018 on) the atomic
+# instructions are inline instead of behind a helper function (-moutline-atomics), which costs DXVK's
+# threads 3 to 25 %.
+set(BSR_ARCH "armv8-a" CACHE STRING "processor baseline of the native code")
 target_compile_options(tm_dxvk PRIVATE -march=${BSR_ARCH} -moutline-atomics)
 
 add_library(bsr_d3d11 STATIC ${AC_ROOT}/gfx/d3d11/d3d11_bridge.cpp)
