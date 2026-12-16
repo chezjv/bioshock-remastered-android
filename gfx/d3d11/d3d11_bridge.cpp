@@ -1914,6 +1914,7 @@ static void stats_frame(void) {
 extern "C" void tmMarkVulkanBootOk(void);
 #endif
 extern "C" uint32_t tm_gfx_present_count(void) { return g_present_count.load(std::memory_order_relaxed); }
+#include "post_fx.inc"
 static HRESULT sc_Present_impl(IDXGISwapChain* s, uint32_t sync, uint32_t flags) {
     // TM_SYNC_INTERVAL overrides the game's choice (it presents with 0 = "as fast as
     // possible" by default). On Android the default is 1: the queue paces the game to
@@ -1947,6 +1948,7 @@ static HRESULT sc_Present_impl(IDXGISwapChain* s, uint32_t sync, uint32_t flags)
         if (cap_at > 0 && g_present_count.load(std::memory_order_relaxed) == (uint32_t)cap_at) g_cap_req = 1;
     }
     cap_frame_boundary(g_cap_ctx);
+    fx_present(s, g_cap_ctx);
     /* Present can wait for the display: let other guest threads run meanwhile.
      * The gate holds the frame while the app is paused or has no surface. */
     tm_machine_unlock();
