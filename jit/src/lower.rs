@@ -44,7 +44,50 @@ const ALL_ARITH_FLAGS: u32 =
 /// * 2: level 1, blocks that may have stored a float or a vector count too, and a barrier at
 ///      every guest call and return, which also orders the loads of a callee after those of
 ///      its caller (and the reverse).
+///
+/// These barriers are emitted as two consecutive `fence`s, which `relax_fences` turns into
+/// `dmb ishld; dmb ishst`: together they order everything but a store before a later load,
+/// which x86 does not order either, and cost a third less than `dmb ish`. `mfence` and the
+/// like stay single full barriers.
+///
+/// Functions in the relaxed range (`ac_jit_set_relaxed_range`) belong to a subsystem that runs
+/// on one thread at a time and is handed over through a lock or an event. They only get
+/// `dmb ishst` before their calls and returns, when they store to shared memory at all, so that
+/// a caller can still publish what they wrote.
 static STRONGMEM_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RELAXED_LO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RELAXED_HI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_relaxed_range(lo: u32, hi: u32) {
+    RELAXED_LO.store(lo, std::sync::atomic::Ordering::Relaxed);
+    RELAXED_HI.store(hi, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn is_relaxed(va: u32) -> bool {
+    va >= RELAXED_LO.load(std::sync::atomic::Ordering::Relaxed)
+        && va < RELAXED_HI.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+const DMB_ISH: u32 = 0xD503_3BBF;
+const DMB_ISHLD: u32 = 0xD503_39BF;
+const DMB_ISHST: u32 = 0xD503_3ABF;
+const A64_NOP: u32 = 0xD503_201F;
+
+/// Rewrite each pair of consecutive full barriers (see `set_strongmem_level`).
+fn relax_fences(code: &mut [u8], relaxed: bool) {
+    let word = |c: &[u8], i: usize| u32::from_le_bytes(c[i..i + 4].try_into().unwrap());
+    let (first, second) = if relaxed { (DMB_ISHST, A64_NOP) } else { (DMB_ISHLD, DMB_ISHST) };
+    let mut i = 0;
+    while i + 8 <= code.len() {
+        if word(code, i) == DMB_ISH && word(code, i + 4) == DMB_ISH {
+            code[i..i + 4].copy_from_slice(&first.to_le_bytes());
+            code[i + 4..i + 8].copy_from_slice(&second.to_le_bytes());
+            i += 8;
+        } else {
+            i += 4;
+        }
+    }
+}
 
 pub fn set_strongmem_level(level: u32) {
     STRONGMEM_LEVEL.store(level.min(2), std::sync::atomic::Ordering::Relaxed);
@@ -550,6 +593,9 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) sm_last_base: Register,
     pub(crate) sm_last_valid: bool,
     pub(crate) sm_frame_ebp: bool,
+    /// The function is in the relaxed range; `sm_stores`: it stores outside its stack frame.
+    pub(crate) sm_relaxed: bool,
+    pub(crate) sm_stores: bool,
     helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
     pub(crate) sig_call_guest: cranelift_codegen::ir::SigRef,
     pub(crate) sig_jit_fn: cranelift_codegen::ir::SigRef,
@@ -780,7 +826,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     /// Strong memory ordering: called before an integer store to guest memory.
     fn sm_before_store(&mut self, ins: &Instruction) {
-        if self.sm_level == 0 {
+        if self.sm_level == 0 || self.sm_relaxed {
             return;
         }
         let base = ins.memory_base();
@@ -789,11 +835,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
         let same_object = self.sm_last_valid && base != Register::None && base == self.sm_last_base;
         if self.sm_pending && !same_object {
-            self.b.ins().fence();
+            self.sm_fence();
         }
         self.sm_pending = true;
         self.sm_last_base = base;
         self.sm_last_valid = true;
+    }
+
+    fn sm_fence(&mut self) {
+        self.b.ins().fence();
+        self.b.ins().fence();
     }
 
     /// Strong memory ordering: called before a guest instruction that leaves the straight line
@@ -802,8 +853,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if self.sm_level == 0 {
             return;
         }
-        if self.sm_pending || always {
-            self.b.ins().fence();
+        if self.sm_relaxed {
+            if always && self.sm_stores {
+                self.sm_fence();
+            }
+        } else if self.sm_pending || always {
+            self.sm_fence();
         }
         self.sm_pending = false;
         self.sm_last_valid = false;
@@ -2967,6 +3022,16 @@ pub fn compile_function_for_isa(
                 _ => false,
             }
         };
+        let sm_relaxed = is_relaxed(decoded.entry);
+        let sm_stores = sm_relaxed
+            && decoded.instructions.values().any(|i| {
+                let base = i.memory_base();
+                i.is_string_instruction()
+                    || (i.op0_kind() == OpKind::Memory
+                        && !matches!(i.mnemonic(), Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push)
+                        && i.flow_control() == FlowControl::Next
+                        && !(base == Register::ESP || (base == Register::EBP && sm_frame_ebp)))
+            });
         let mut lower = Lowerer {
             b: &mut b,
             cpu,
@@ -2991,6 +3056,8 @@ pub fn compile_function_for_isa(
             sm_last_base: Register::None,
             sm_last_valid: false,
             sm_frame_ebp,
+            sm_relaxed,
+            sm_stores,
             helper_gvs: [None; HELPER_COUNT],
             sig_call_guest,
             sig_jit_fn,
@@ -3098,7 +3165,11 @@ pub fn compile_function_for_isa(
                 }
             }
         }
-        (compiled.code_buffer().to_vec(), raw_relocs)
+        let mut bytes = compiled.code_buffer().to_vec();
+        if cfg!(target_arch = "aarch64") {
+            relax_fences(&mut bytes, is_relaxed(decoded.entry));
+        }
+        (bytes, raw_relocs)
     };
 
     let relocs: Vec<(u32, u16)> = raw_relocs

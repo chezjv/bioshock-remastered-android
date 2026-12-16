@@ -345,6 +345,11 @@ static int tm_shim_is_lockfree(const char *key) {
             || !strcmp(fn, "sqrt") || !strcmp(fn, "pow") || !strcmp(fn, "exp") || !strcmp(fn, "log") || !strcmp(fn, "log10")
             || !strcmp(fn, "floor") || !strcmp(fn, "ceil") || !strcmp(fn, "fmod") || !strcmp(fn, "fabs")
             || !strcmp(fn, "abs") || !strcmp(fn, "labs")
+            || !strcmp(fn, "tolower") || !strcmp(fn, "toupper") || !strcmp(fn, "isalpha") || !strcmp(fn, "isdigit")
+            || !strcmp(fn, "isspace") || !strcmp(fn, "strstr") || !strcmp(fn, "strnlen") || !strcmp(fn, "wcslen")
+            || !strcmp(fn, "_wcsicmp") || !strcmp(fn, "_wcsnicmp") || !strcmp(fn, "wcsncpy")
+            || !strcmp(fn, "_isnan") || !strcmp(fn, "_finite") || !strcmp(fn, "ldexp") || !strcmp(fn, "frexp")
+            || !strcmp(fn, "modf") || !strcmp(fn, "atoi")
             || strncmp(fn, "_CI", 3) == 0 || strncmp(fn, "__libm_sse2_", 12) == 0;
     }
     return 0;

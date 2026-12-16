@@ -110,8 +110,12 @@ static void range_init(void) {
     const char *dash = strchr(rr, '-');
     g_range_hi = dash ? (uint32_t)strtoul(dash + 1, NULL, 16) : g_range_lo;
 }
+/* Each thread takes 64 entries at a time: one shared counter and neighbouring entries written by
+ * several threads cost the Flash thread a tenth of its time in cache line transfers. */
 static unsigned shim_ring_note(uintptr_t fn) {
-    unsigned k = __atomic_fetch_add(&g_shim_ring_i, 1u, __ATOMIC_RELAXED) % TM_SHIM_RING;
+    static __thread unsigned t_ring;
+    if (!(t_ring & 63u)) t_ring = __atomic_fetch_add(&g_shim_ring_i, 64u, __ATOMIC_RELAXED);
+    unsigned k = t_ring++ % TM_SHIM_RING;
     uint32_t sp = g_esp;
     g_shim_ring[k].esp0 = sp;
     g_shim_ring[k].esp1 = 0;

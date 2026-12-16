@@ -249,6 +249,12 @@ pub extern "C" fn ac_jit_set_uncached_range(lo: u32, hi: u32) {
     cache::set_uncached_range(lo, hi);
 }
 
+/// Guest functions in `lo..hi` run on one thread at a time (lower::set_strongmem_level). Before init.
+#[no_mangle]
+pub extern "C" fn ac_jit_set_relaxed_range(lo: u32, hi: u32) {
+    lower::set_relaxed_range(lo, hi);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ac_jit_init(
     cache_dir: *const c_char,
@@ -301,7 +307,7 @@ pub unsafe extern "C" fn ac_jit_init(
     };
     lower::set_strongmem_level(strongmem);
     eprintln!("ac_jit strong memory ordering level {strongmem} (parallel guest threads: {parallel})");
-    let sha16 = if strongmem == 0 { sha16 } else { format!("{sha16}-sm{strongmem}") };
+    let sha16 = if strongmem == 0 { sha16 } else { format!("{sha16}-sm{strongmem}r") };
     let check_cs = std::env::var("AC_JIT_CHECK_CALLEE_SAVED").map(|v| v.trim() == "1").unwrap_or(false);
     lower::set_check_callee_saved(check_cs);
     if check_cs {

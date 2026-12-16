@@ -14,6 +14,8 @@ extern "C" {
 /* Exported by Rust staticlib libacjit.a */
 void ac_jit_set_aot_bundle(const uint8_t *ptr, size_t len);
 void ac_jit_set_uncached_range(uint32_t lo, uint32_t hi);
+/* guest functions in [lo, hi) belong to a subsystem that runs on one thread at a time: fewer barriers; before init */
+void ac_jit_set_relaxed_range(uint32_t lo, uint32_t hi);
 int  ac_jit_init(const char *cache_dir, uint32_t exe_base, const uint8_t *exe_ptr,
                  uint32_t exe_size, const uint32_t *eh_vas, uint32_t eh_count);
 int  ac_jit_add_image(uint32_t base, const uint8_t *ptr, uint32_t size);

@@ -1753,12 +1753,14 @@ extern "C" void tm_gfx_set_max_fps(int fps) { g_fps_override.store(fps); }
  * Odin3 (Snapdragon 8 Elite) cpu0-5 run at 3.53 GHz, cpu6-7 at 4.32 GHz -- 22 % more for a frame
  * that needs 8.5 ms against a 120 fps budget of 8.3 ms.
  *   TM_PRIME (default 1): above 60 fps the thread binds itself to the CPUs with the highest
- *     maximum clock (only when those are not all CPUs anyway);
+ *     maximum clock (only when those are not all CPUs anyway); TM_PRIME=2 binds the render
+ *     thread and the Flash thread, which run one after the other, at any frame rate;
  *   TM_ADPF (default 1): an Android performance hint session (Android 13+, libandroid,
  *     loaded at runtime) gets the frame budget as its target and every frame's work time,
  *     so the scheduler raises the clock before frames run late. */
 #ifdef __ANDROID__
 #include <dlfcn.h>
+#include <dirent.h>
 #include <sched.h>
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -1769,7 +1771,7 @@ typedef int (*adpf_update_t)(void*, int64_t);
 typedef int (*adpf_report_t)(void*, int64_t);
 adpf_update_t g_adpf_update; adpf_report_t g_adpf_report; void* g_adpf;
 int64_t g_adpf_target;
-void cpu_prime_bind() {
+void cpu_prime_bind(int tid = 0) {
     const char* e = getenv("TM_PRIME");
     if (e && *e == '0') return;
     long best = 0, f[64]; int n = 0;
@@ -1784,8 +1786,24 @@ void cpu_prime_bind() {
     cpu_set_t set; CPU_ZERO(&set); int k = 0;
     for (int i = 0; i < n; i++) if (f[i] == best) { CPU_SET(i, &set); k++; }
     if (best <= 0 || k == 0 || k == n) { TM_INFO("cpu: %d CPUs, no faster cluster to bind the render thread to", n); return; }
-    int r = sched_setaffinity(0, sizeof set, &set);
-    TM_INFO("cpu: render thread bound to the %d fastest of %d CPUs (%ld kHz)%s", k, n, best, r ? " -- failed" : "");
+    int r = sched_setaffinity(tid, sizeof set, &set);
+    TM_INFO("cpu: %s thread bound to the %d fastest of %d CPUs (%ld kHz)%s", tid ? "Flash" : "render", k, n, best, r ? " -- failed" : "");
+}
+int find_thread(const char* name) {
+    DIR* d = opendir("/proc/self/task");
+    if (!d) return 0;
+    int found = 0;
+    while (dirent* de = readdir(d)) {
+        if (de->d_name[0] == '.') continue;
+        char path[64], comm[32] = ""; snprintf(path, sizeof path, "/proc/self/task/%.12s/comm", de->d_name);
+        FILE* fp = fopen(path, "r");
+        if (!fp) continue;
+        if (fgets(comm, sizeof comm, fp)) { comm[strcspn(comm, "\n")] = 0; if (!strcmp(comm, name)) found = atoi(de->d_name); }
+        fclose(fp);
+        if (found) break;
+    }
+    closedir(d);
+    return found;
 }
 void adpf_open(int64_t target_ns) {
     const char* e = getenv("TM_ADPF");
@@ -1811,6 +1829,12 @@ static void cpu_frame(uint64_t work_ns, int fps) {
     // cores, which run cooler (the panel drops to 60 Hz anyway once the device is warm).
     static int bound;
     if (!bound && fps > 60) { bound = 1; cpu_prime_bind(); }
+    static int always = -1; static uint32_t frames;
+    if (always < 0) { const char* e = getenv("TM_PRIME"); always = e && *e == '2'; }
+    if (always && ++frames == 300) {                // the Flash thread exists by then
+        if (!bound) { bound = 1; cpu_prime_bind(); }
+        if (int tid = find_thread("Flash_Update")) cpu_prime_bind(tid);
+    }
     if (!init) { init = 1; adpf_open(target); }
     if (!g_adpf) return;
     if (target != g_adpf_target) { g_adpf_update(g_adpf, target); g_adpf_target = target; }
@@ -2103,6 +2127,10 @@ struct MapRec {
     uint32_t nfl = 0; struct { uint32_t lo, hi; } fl[6] = {};   // ranges already flushed since the last Unmap
 };
 std::unordered_map<uint64_t, MapRec> g_maps;
+// Highest subresource ever mapped, plus one, of each resource in g_maps: forgetting or
+// invalidating a resource then looks up its few entries instead of walking the whole table,
+// which took 14 % of the render thread (UpdateSubresource invalidates on every call).
+std::unordered_map<uint32_t, uint32_t> g_map_subs;
 std::mutex g_map_mu;
 inline uint64_t map_key(uint32_t res, uint32_t sub) { return ((uint64_t)res << 32) | sub; }
 struct LazyBuf { uint32_t res; MapRec* rec; };
@@ -2219,6 +2247,7 @@ static void lazy_pre_draw_slow(int kind, uint32_t count, uint32_t start, int32_t
 extern "C" uint32_t tm_map_begin(uint32_t res, uint32_t sub, void* host, uint32_t total, uint32_t type, int is_buffer) {
     std::lock_guard<std::mutex> l(g_map_mu);
     MapRec& m = g_maps[map_key(res, sub)];
+    if (!m.gbuf) { uint32_t& subs = g_map_subs[res]; if (sub >= subs) subs = sub + 1; }
     bool append = type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE;
     if (type != D3D11_MAP_READ) ib_shadow_drop(res);   // written through Map from now on: the staging copy is the mirror
     // A lazily flushed buffer that is suddenly used another way gets its pending data first.
@@ -2275,8 +2304,11 @@ extern "C" int tm_map_peek(uint32_t res, uint32_t sub, uint32_t* gbuf, uint32_t*
 extern "C" void tm_map_invalidate(uint32_t res) {
     std::lock_guard<std::mutex> l(g_map_mu);
     ib_shadow_drop(res);
-    if (g_maps.empty()) return;
-    for (auto it = g_maps.begin(); it != g_maps.end(); ++it) if ((uint32_t)(it->first >> 32) == res) {
+    auto ns = g_map_subs.find(res);
+    if (ns == g_map_subs.end()) return;
+    for (uint32_t sub = 0; sub < ns->second; sub++) {
+        auto it = g_maps.find(map_key(res, sub));
+        if (it == g_maps.end()) continue;
         if (it->second.lazy) lazy_whole(it->second);  // what the game wrote before goes in first
         it->second.valid = false; it->second.dirty = false;
     }
@@ -2288,10 +2320,15 @@ extern "C" void tm_map_forget(uint32_t res) {
     g_layout_info.erase(res);
     g_query_info.erase(res);
     ib_shadow_drop(res);
-    for (auto it = g_maps.begin(); it != g_maps.end();) {
-        if ((uint32_t)(it->first >> 32) == res) { if (it->second.gbuf) tm_gfree(it->second.gbuf); it = g_maps.erase(it); }
-        else ++it;
+    auto ns = g_map_subs.find(res);
+    if (ns == g_map_subs.end()) return;
+    for (uint32_t sub = 0; sub < ns->second; sub++) {
+        auto it = g_maps.find(map_key(res, sub));
+        if (it == g_maps.end()) continue;
+        if (it->second.gbuf) tm_gfree(it->second.gbuf);
+        g_maps.erase(it);
     }
+    g_map_subs.erase(ns);
 }
 
 // ---------------------------------------------------------------- float watch
