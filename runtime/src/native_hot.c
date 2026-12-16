@@ -219,6 +219,9 @@ void tm_native_hot_install(uint32_t image_base) {
     static const uint8_t sig3[] = { 0x55, 0x8B, 0xEC, 0x51, 0x53, 0x8B, 0x5D, 0x08 };
     if (image_base != 0x10900000u || memcmp(G2H(NH_HASH), sig1, sizeof sig1)) return;
     if (!env_on("BSR_NO_RELAXED")) ac_jit_set_relaxed_range(NH_FLASH_LO, NH_FLASH_HI);
+    /* The engine's D3D11 layer: one render thread, fed through events. Its barriers took a tenth
+     * of that thread. BSR_NO_LIGHT_RENDER=1 keeps them all. */
+    if (!env_on("BSR_NO_LIGHT_RENDER")) ac_jit_set_light_range(0x10DE0000u, 0x10E50000u);
     ho_install();
     if (env_on("BSR_NO_NATIVE_HOT")) return;
     ac_jit_set_uncached_range(NH_HASH, NH_HASH + 1);

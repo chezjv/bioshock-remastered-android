@@ -120,6 +120,8 @@ impl JitEngine {
             return None;
         }
 
+        lower::lighten_fences(target, &mut patched);
+
         let ptr = match self.arena.emit(&patched) {
             Ok(p) => p,
             Err(e) => {
@@ -253,6 +255,12 @@ pub extern "C" fn ac_jit_set_uncached_range(lo: u32, hi: u32) {
 #[no_mangle]
 pub extern "C" fn ac_jit_set_relaxed_range(lo: u32, hi: u32) {
     lower::set_relaxed_range(lo, hi);
+}
+
+/// Guest functions in `lo..hi` get lighter barriers, same disk cache (lower::set_light_range). Before init.
+#[no_mangle]
+pub extern "C" fn ac_jit_set_light_range(lo: u32, hi: u32) {
+    lower::set_light_range(lo, hi);
 }
 
 #[no_mangle]

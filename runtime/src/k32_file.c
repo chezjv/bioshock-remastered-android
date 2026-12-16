@@ -342,6 +342,27 @@ static int fs_log(void) {
     if (tm_fs_log < 0) { const char *e = getenv("TM_FS_LOG"); tm_fs_log = e && *e && *e != '0'; }
     return tm_fs_log;
 }
+/* <user>/fast/<path below the game folder>: a copy of a game file on faster storage (the game may be
+ * on an SD card). Used when it has the size of the original. BSR_NO_FAST_DIR=1 ignores the folder. */
+static int open_fast(const char *host) {
+    static int on = -1;
+    char p[3200]; struct stat a, b;
+    size_t n = strlen(g_game_dir);
+    if (on < 0) {
+        const char *e = getenv("BSR_NO_FAST_DIR");
+        snprintf(p, sizeof p, "%s/fast", g_user_dir);
+        int dir = !(e && *e == '1') && stat(p, &a) == 0 && S_ISDIR(a.st_mode);
+        if (dir) TM_INFO("fast copies of game files: %s", p);
+        on = dir;
+    }
+    if (!on || !n || strncmp(host, g_game_dir, n)) return -1;
+    snprintf(p, sizeof p, "%s/fast%s%s", g_user_dir, host[n] == '/' ? "" : "/", host + n);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, &a) || !S_ISREG(a.st_mode) || stat(host, &b) || a.st_size != b.st_size) { close(fd); return -1; }
+    return fd;
+}
+
 static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, uint32_t attrs) {
     char host[2048];
     int is_game = 0, confirmed_missing = 0;
@@ -367,7 +388,8 @@ static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp, u
     int existed = 0;
     int fd = -1;
     if (is_game && !wr && !(flags & O_CREAT) && !(attrs & 0x02000000u)) {
-        fd = open(host, O_RDONLY | O_CLOEXEC);
+        fd = open_fast(host);
+        if (fd < 0) fd = open(host, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
                 close(fd);

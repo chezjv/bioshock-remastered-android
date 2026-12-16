@@ -4,7 +4,7 @@
 use crate::arena::{CodeTable, WxArena};
 use crate::cpu::AcJitFn;
 use crate::helpers::HELPER_COUNT;
-use crate::lower::{patch_relocs, CompiledCode};
+use crate::lower::{lighten_fences, patch_relocs, CompiledCode};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -129,6 +129,7 @@ pub fn load_from_reader<R: Read>(
         if patch_relocs(&mut code_buf, &relocs).is_err() {
             break;
         }
+        lighten_fences(va, &mut code_buf);
         let Ok(ptr) = arena.emit(&code_buf) else {
             break;
         };

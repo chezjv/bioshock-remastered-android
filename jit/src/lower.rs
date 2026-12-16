@@ -89,6 +89,35 @@ fn relax_fences(code: &mut [u8], relaxed: bool) {
     }
 }
 
+static LIGHT_LO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LIGHT_HI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Guest functions in `[lo, hi)` keep only the store-store half of each barrier pair. Unlike the
+/// relaxed range this is applied when the code goes into memory, freshly translated or from the
+/// disk cache, so the cache stays the same with and without it.
+pub fn set_light_range(lo: u32, hi: u32) {
+    LIGHT_LO.store(lo, std::sync::atomic::Ordering::Relaxed);
+    LIGHT_HI.store(hi, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn lighten_fences(va: u32, code: &mut [u8]) {
+    if va < LIGHT_LO.load(std::sync::atomic::Ordering::Relaxed)
+        || va >= LIGHT_HI.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut i = 0;
+    while i + 8 <= code.len() {
+        if code[i..i + 4] == DMB_ISHLD.to_le_bytes() && code[i + 4..i + 8] == DMB_ISHST.to_le_bytes() {
+            code[i..i + 4].copy_from_slice(&DMB_ISHST.to_le_bytes());
+            code[i + 4..i + 8].copy_from_slice(&A64_NOP.to_le_bytes());
+            i += 8;
+        } else {
+            i += 4;
+        }
+    }
+}
+
 pub fn set_strongmem_level(level: u32) {
     STRONGMEM_LEVEL.store(level.min(2), std::sync::atomic::Ordering::Relaxed);
 }

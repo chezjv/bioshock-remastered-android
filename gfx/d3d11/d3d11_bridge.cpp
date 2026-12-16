@@ -15,6 +15,9 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 #include <time.h>
 #include <vector>
 #ifdef __ANDROID__
@@ -1860,6 +1863,7 @@ static void cpu_frame(uint64_t, int) {}
 static uint64_t g_ft_sum_ns, g_ft_present_ns; static uint32_t g_ft_n; static uint32_t g_ft_hist[64];   /* 0.5 ms buckets */
 static uint64_t g_hb_t0, g_hb_work_ns, g_hb_pres_ns; static uint32_t g_hb_frames;
 extern "C" uint32_t __attribute__((weak)) tm_openal_take_queue_count(void);
+extern "C" void __attribute__((weak)) ac_jit_stats(uint64_t* compiled_out, uint64_t* cached_out);
 extern "C" uint32_t __attribute__((weak)) tm_openal_take_underrun_count(void);
 extern "C" uint32_t __attribute__((weak)) tm_free_region_take_calls(void);
 static void ft_add(uint64_t work_ns, uint64_t present_ns) {
@@ -1949,11 +1953,14 @@ static HRESULT sc_Present_impl(IDXGISwapChain* s, uint32_t sync, uint32_t flags)
     // guest thread had it), reading files, creating D3D objects.
     static uint64_t frame_t0;
     if (tm_diag_on()) {
+        static uint64_t jit_last; uint64_t jit_n = 0, jit_c = 0;
+        if (ac_jit_stats) ac_jit_stats(&jit_n, &jit_c);
+        uint32_t translated = (uint32_t)(jit_n - jit_last); jit_last = jit_n;
         uint64_t t_in = tm_now_ns();
         uint64_t wait = tm_diag_take(0), io = tm_diag_take(1);
         if (frame_t0 && t_in - frame_t0 > (uint64_t)tm_diag_on() * 1000000ull)
-            TM_INFO("long frame %u: %.1f ms of work (waiting for the machine %.1f ms, file reads %.1f ms, %u objects created, %u draws)",
-                    tm_gfx_present_count(), (t_in - frame_t0) / 1e6, wait / 1e6, io / 1e6, g_frame_created, g_frame_draws);
+            TM_INFO("long frame %u: %.1f ms of work (waiting for the machine %.1f ms, file reads %.1f ms, %u objects created, %u draws, %u functions translated)",
+                    tm_gfx_present_count(), (t_in - frame_t0) / 1e6, wait / 1e6, io / 1e6, g_frame_created, g_frame_draws, translated);
     }
     g_frame_created = 0; g_frame_draws = 0;
     {
@@ -2200,6 +2207,23 @@ static void lazy_flush_all(uint32_t res) {
     if (!g_lazy_count) return;
     if (MapRec* m = lazy_find(res)) lazy_whole(*m);
 }
+// Smallest and largest index, the strip-cut value 0xFFFF left out.
+static void index_range16(const uint16_t* p, uint32_t n, uint32_t& mn, uint32_t& mx) {
+    uint32_t i = 0;
+#ifdef __aarch64__
+    if (n >= 16) {
+        uint16x8_t lo = vdupq_n_u16(0xFFFF), hi = vdupq_n_u16(0), one = vdupq_n_u16(1);
+        for (; i + 16 <= n; i += 16) {
+            uint16x8_t a = vld1q_u16(p + i), b = vld1q_u16(p + i + 8);
+            lo = vminq_u16(lo, vminq_u16(a, b));                            // a cut value never lowers the minimum
+            hi = vmaxq_u16(hi, vmaxq_u16(vaddq_u16(a, one), vaddq_u16(b, one)));   // + 1 turns it into 0: never raises the maximum
+        }
+        uint32_t l = vminvq_u16(lo), h = vmaxvq_u16(hi);
+        if (h) { if (l < mn) mn = l; if (h - 1 > mx) mx = h - 1; }
+    }
+#endif
+    for (; i < n; i++) { uint32_t v = p[i]; if (v == 0xFFFFu) continue; if (v < mn) mn = v; if (v > mx) mx = v; }
+}
 static void lazy_pre_draw_slow(int kind, uint32_t count, uint32_t start, int32_t base_vertex, uint32_t inst_count, uint32_t start_inst) {
     // Which of the bound buffers are lazy at all?
     MapRec* vb[32]; uint32_t used = 0;
@@ -2234,7 +2258,7 @@ static void lazy_pre_draw_slow(int kind, uint32_t count, uint32_t start, int32_t
             }
             if (idx && ihi <= ibtotal) {
                 uint32_t mn = 0xFFFFFFFFu, mx = 0;
-                if (isz == 2) { const uint16_t* p = (const uint16_t*)(idx + ilo); for (uint32_t i = 0; i < count; i++) { uint32_t v = p[i]; if (v == 0xFFFFu) continue; if (v < mn) mn = v; if (v > mx) mx = v; } }
+                if (isz == 2) index_range16((const uint16_t*)(idx + ilo), count, mn, mx);
                 else          { const uint32_t* p = (const uint32_t*)(idx + ilo); for (uint32_t i = 0; i < count; i++) { uint32_t v = p[i]; if (v == 0xFFFFFFFFu) continue; if (v < mn) mn = v; if (v > mx) mx = v; } }
                 if (mn <= mx) { vmin = (int64_t)base_vertex + mn; vmax = (int64_t)base_vertex + mx; known = true; }
             }
