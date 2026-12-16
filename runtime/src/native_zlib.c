@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 #define NZ_INFLATE   0x10D6F690u          /* int inflate(ecx = strm, edx = flush) */
 
@@ -150,6 +153,170 @@ static void nz_read_zlib(void) {
     RETC(0);
 }
 
+/* A 32-bit lossless picture of a movie:
+ *     void read_image5(ecx = loader { reader, ... }, edx = image { data, width, height, pitch }, [esp+4] = alpha)
+ * The game inflates the whole picture into a temporary block, then reorders it one byte at a time
+ * (ARGB -> RGBA, or RGB when alpha is 0). The map and the manual are loaded again each time they are opened:
+ * 58 MB of pixels, about a second with the game standing still. Inflate and reorder here by rows, and keep
+ * the large pictures in memory for the next time. BSR_NO_IMAGE_CACHE=1 keeps none. */
+#define NZ_IMAGE5      0x10E65C00u
+#define AR_TOTAL       0x3Cu
+#define IMG_KEEP_MIN   (2u << 20)
+#define IMG_KEEP_MAX   (96u << 20)        /* all kept pictures together */
+#define IMG_SLOTS      16
+typedef struct {
+    uint8_t *px; uint32_t w, h, alpha, pos, total, bytes, zlen, head_n, used;
+    uint64_t head; uint8_t tail[64];
+} img_rec;
+static img_rec g_img[IMG_SLOTS];
+static uint32_t g_img_bytes, g_img_clock;
+static pthread_mutex_t g_img_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t img_hash(const uint8_t *p, uint32_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (uint32_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+static void img_swizzle(uint8_t *d, const uint8_t *s, uint32_t w, uint32_t alpha) {
+    uint32_t i = 0;
+#ifdef __aarch64__
+    for (; i + 16 <= w; i += 16) {
+        uint8x16x4_t v = vld4q_u8(s + 4 * i);
+        if (alpha) { uint8x16x4_t o = {{ v.val[1], v.val[2], v.val[3], v.val[0] }}; vst4q_u8(d + 4 * i, o); }
+        else       { uint8x16x3_t o = {{ v.val[1], v.val[2], v.val[3] }}; vst3q_u8(d + 3 * i, o); }
+    }
+#endif
+    for (; i < w; i++) {
+        uint8_t *q = d + (alpha ? 4 : 3) * (size_t)i; const uint8_t *t = s + 4 * (size_t)i;
+        q[0] = t[1]; q[1] = t[2]; q[2] = t[3]; if (alpha) q[3] = t[0];
+    }
+}
+static void img_rows(uint32_t data, uint32_t pitch, uint8_t *keep, uint32_t row, uint32_t h, int store) {
+    for (uint32_t y = 0; y < h; y++) {
+        uint8_t *g = (uint8_t *)G2H(data + y * pitch), *k = keep + (size_t)y * row;
+        if (store) memcpy(k, g, row); else memcpy(g, k, row);
+    }
+}
+/* Drop the oldest pictures until `need` more bytes fit; returns a free slot. Called with g_img_mu held. */
+static img_rec *img_room(uint32_t need) {
+    for (;;) {
+        img_rec *fr = NULL, *old = NULL;
+        for (int i = 0; i < IMG_SLOTS; i++) {
+            img_rec *r = &g_img[i];
+            if (!r->px) { if (!fr) fr = r; } else if (!old || r->used < old->used) old = r;
+        }
+        if (fr && g_img_bytes + need <= IMG_KEEP_MAX) return fr;
+        if (!old) return NULL;
+        g_img_bytes -= old->bytes; free(old->px); memset(old, 0, sizeof *old);
+    }
+}
+
+static void nz_read_image5(void) {
+    uint32_t rdr = rd32(g_ecx), img = g_edx, alpha = ARG(0) & 0xFFu;
+    uint32_t data = rd32(img), w = rd32(img + 4), h = rd32(img + 8), pitch = rd32(img + 12);
+    if (!data || (int32_t)w <= 0 || (int32_t)h <= 0 || w > 16384 || h > 16384) RETC(0);
+    uint32_t ar = rd32(rdr + 4), read = rd32(rdr + 8), row = w * (alpha ? 4u : 3u), bytes = row * h;
+    uint32_t buf = tm_galloc(NZ_CHUNK);
+    uint8_t *line = (uint8_t *)malloc((size_t)w * 4);
+    z_stream z; memset(&z, 0, sizeof z);
+    if (!buf || !line || inflateInit(&z) != Z_OK) {
+        TM_WARN("native zlib: out of memory"); if (buf) tm_gfree(buf); free(line); RETC(0);
+    }
+    const char *e = getenv("BSR_NO_IMAGE_CACHE");
+    uint32_t known = read == NZ_AR_READ, step = known ? NZ_CHUNK : 1u, pos = 0, total = 0;
+    int keep = known && bytes >= IMG_KEEP_MIN && bytes <= IMG_KEEP_MAX && pitch >= row && !(e && *e && strcmp(e, "0"));
+    if (known) {
+        pos = tm_call_guest_this(rd32(rd32(ar) + AR_TELL), ar, 0);
+        if (keep) total = tm_call_guest_this(rd32(rd32(ar) + AR_TOTAL), ar, 0);
+    }
+    uint32_t n = tm_call_guest(read, 3, buf, step, ar), head_n = n;
+    uint64_t head = keep && (int32_t)n > 0 && n <= step ? img_hash((const uint8_t *)G2H(buf), n) : 0;
+    if (keep && head) {
+        /* Same place, same beginning; the end of the block (with the checksum of the pixels) must match too. */
+        uint32_t zlen = 0; uint8_t tail[64];
+        pthread_mutex_lock(&g_img_mu);
+        for (int i = 0; i < IMG_SLOTS; i++) {
+            img_rec *r = &g_img[i];
+            if (r->px && r->w == w && r->h == h && r->alpha == alpha && r->pos == pos && r->total == total
+                && r->head_n == n && r->head == head) { zlen = r->zlen; memcpy(tail, r->tail, 64); break; }
+        }
+        pthread_mutex_unlock(&g_img_mu);
+        if (zlen) {
+            int hit = 0;
+            tm_call_guest_this(rd32(rd32(ar) + AR_SEEK), ar, 1, pos + zlen - 64);
+            uint32_t m = tm_call_guest(read, 3, buf, 64, ar);
+            if (m == 64 && !memcmp(G2H(buf), tail, 64)) {
+                pthread_mutex_lock(&g_img_mu);
+                for (int i = 0; i < IMG_SLOTS; i++) {
+                    img_rec *r = &g_img[i];
+                    if (r->px && r->head == head && r->zlen == zlen && r->pos == pos && r->total == total
+                        && r->w == w && r->h == h && r->alpha == alpha) {
+                        r->used = ++g_img_clock; img_rows(data, pitch, r->px, row, h, 0); hit = 1; break;
+                    }
+                }
+                pthread_mutex_unlock(&g_img_mu);
+            }
+            if (hit) {
+                tm_call_guest_this(rd32(rd32(ar) + AR_SEEK), ar, 1, pos + zlen);
+                inflateEnd(&z); tm_gfree(buf); free(line);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                RETC(0);
+            }
+            tm_call_guest_this(rd32(rd32(ar) + AR_SEEK), ar, 1, pos);
+            n = tm_call_guest(read, 3, buf, step, ar);
+        }
+    }
+    uint32_t y = 0, spare = 0;
+    int r = Z_OK;
+    z.next_out = line; z.avail_out = w * 4;
+    while (r == Z_OK) {
+        if ((int32_t)n <= 0 || n > step) { r = Z_BUF_ERROR; break; }
+        z.next_in = (Bytef *)G2H(buf); z.avail_in = n;
+        while (r == Z_OK) {
+            r = inflate(&z, Z_SYNC_FLUSH);
+            if (y < h && z.avail_out == 0) {
+                img_swizzle((uint8_t *)G2H(data + y * pitch), line, w, alpha);
+                y++;
+                if (y < h) { z.next_out = line; z.avail_out = w * 4; continue; }
+            }
+            if (y >= h && r == Z_OK && z.avail_out == 0) {      /* only the checksum should be left */
+                z.next_out = (Bytef *)&spare; z.avail_out = 1;
+                r = inflate(&z, Z_SYNC_FLUSH);
+                if (r == Z_OK && z.avail_out == 0) r = Z_DATA_ERROR;
+            }
+            if (z.avail_in == 0 || r == Z_BUF_ERROR) break;
+        }
+        if (r == Z_BUF_ERROR && z.avail_in == 0) r = Z_OK;      /* it only wants more input */
+        if (r == Z_OK) n = tm_call_guest(read, 3, buf, step, ar);
+    }
+    uint32_t zlen = (uint32_t)z.total_in;
+    if (r != Z_STREAM_END || y != h)
+        TM_WARN("native zlib: picture %ux%u: %u rows, inflate returned %d (%s)", w, h, y, r, z.msg ? z.msg : "");
+    else if (keep && head && zlen >= 64) {
+        tm_call_guest_this(rd32(rd32(ar) + AR_SEEK), ar, 1, pos + zlen - 64);
+        uint32_t m = tm_call_guest(read, 3, buf, 64, ar);
+        uint8_t *px = m == 64 ? (uint8_t *)malloc(bytes) : NULL;
+        if (px) {
+            img_rows(data, pitch, px, row, h, 1);
+            pthread_mutex_lock(&g_img_mu);
+            img_rec *s = img_room(bytes);
+            if (s) {
+                *s = (img_rec){ .px = px, .w = w, .h = h, .alpha = alpha, .pos = pos, .total = total, .bytes = bytes,
+                                .zlen = zlen, .head_n = head_n, .head = head, .used = ++g_img_clock };
+                memcpy(s->tail, G2H(buf), 64); g_img_bytes += bytes; px = NULL;
+                TM_INFO("movie picture %ux%u kept (%u MB in all)", w, h, g_img_bytes >> 20);
+            }
+            pthread_mutex_unlock(&g_img_mu);
+            free(px);
+        }
+    }
+    if (known) tm_call_guest_this(rd32(rd32(ar) + AR_SEEK), ar, 1, pos + zlen);
+    inflateEnd(&z);
+    tm_gfree(buf); free(line);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    RETC(0);
+}
+
 /* Before ac_jit_init: the cached translation of inflate() must not be loaded in front of the override. */
 void tm_native_zlib_install(uint32_t image_base) {
     static const uint8_t sig[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x44, 0x8B, 0xC1 };
@@ -166,6 +333,11 @@ void tm_native_zlib_install(uint32_t image_base) {
     if (!memcmp(G2H(NZ_READZ), sig2, sizeof sig2) && !memcmp(G2H(NZ_AR_READ), sig3, sizeof sig3)) {
         ac_jit_set_uncached_range(NZ_READZ, NZ_READZ + 1);
         tm_add_override_lockfree(NZ_READZ, nz_read_zlib);
+        static const uint8_t sig4[] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x18, 0x53, 0x8B, 0xDA, 0x56, 0x8B, 0x43, 0x04 };
+        if (!memcmp(G2H(NZ_IMAGE5), sig4, sizeof sig4)) {
+            ac_jit_set_uncached_range(NZ_IMAGE5, NZ_IMAGE5 + 1);
+            tm_add_override_lockfree(NZ_IMAGE5, nz_read_image5);
+        }
     }
     TM_INFO("native zlib: inflate() at %08X runs on the system zlib %s", NZ_INFLATE, zlibVersion());
 }

@@ -2211,7 +2211,8 @@ static void lazy_flush_all(uint32_t res) {
 static void index_range16(const uint16_t* p, uint32_t n, uint32_t& mn, uint32_t& mx) {
     uint32_t i = 0;
 #ifdef __aarch64__
-    if (n >= 16) {
+    static const bool simd = [] { const char* e = getenv("BSR_NO_LIGHT_RENDER"); return !(e && *e && *e != '0'); }();   // one switch to compare both
+    if (simd && n >= 16) {
         uint16x8_t lo = vdupq_n_u16(0xFFFF), hi = vdupq_n_u16(0), one = vdupq_n_u16(1);
         for (; i + 16 <= n; i += 16) {
             uint16x8_t a = vld1q_u16(p + i), b = vld1q_u16(p + i + 8);
