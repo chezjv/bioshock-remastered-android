@@ -60,6 +60,7 @@ endif()
 add_library(bioshockremastered SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/jni_main.c
   ${CMAKE_CURRENT_SOURCE_DIR}/vk_driver.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/framegen.cpp
   ${RT_SOURCES}
   ${AOT_SOURCES})
 target_include_directories(bioshockremastered PRIVATE ${AC_ROOT}/runtime/include ${PCRECOMP}/runtime/recomp32)

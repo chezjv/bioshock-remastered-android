@@ -114,6 +114,7 @@ static void fatal_hold(const char *why) {
 extern const char *acGetVulkanDriverSummary(void);
 extern void acLoadCustomVulkanDriver(const char *tempDir);
 extern void acMarkVulkanBootOk(void);
+extern void acLoadFrameGen(const char *userDir, const char *tempDir);
 void tm_user32_set_screen(int w, int h);
 
 /* Settings that outlive a launch: <user dir>/env.txt, one NAME=VALUE per line ('#' starts a
@@ -247,6 +248,7 @@ JNIEXPORT void JNICALL Java_ch_plum_bioshockremastered_MainActivity_nativeStart(
         char ep[1100]; snprintf(ep, sizeof ep, "%s/stderr.log", g_paths[2]);
         if (freopen(ep, "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     }
+    acLoadFrameGen(g_paths[2], g_paths[3]);
     tm_log_sink = log_sink;
     tm_status_sink = status_sink;
     rumble_init(env, c);
